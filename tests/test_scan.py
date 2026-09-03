@@ -52,6 +52,8 @@ def test_scan_finds_exposed_mcp(tmp_path):
 def test_scan_clean_repo_exits_zero(tmp_path):
     clean = tmp_path / "clean"
     clean.mkdir()
+    (clean / ".claude").mkdir()
+    (clean / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
     (clean / "package.json").write_text('{"name":"clean","version":"0","dependencies":{}}')
     sarif_out = tmp_path / "out.sarif"
     runner = CliRunner()
@@ -162,7 +164,11 @@ def test_scan_default_output_reports_manifest_and_component_counts(tmp_path):
 def test_scan_reports_parse_failure_not_no_manifests(tmp_path):
     """A target containing only malformed manifests must surface the parse
     failure rather than silently reporting no findings on zero manifests."""
-    (tmp_path / "package.json").write_text("{invalid json !!!")
+    # `.claude/settings.json` is both a declared-agent evidence file (ADR-0044,
+    # matched by path) and a registry manifest, so one malformed file gives a
+    # declared agent with exactly one manifest, all of which failed to parse.
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text("{invalid json !!!")
     runner = CliRunner()
     result = runner.invoke(
         main,
@@ -188,7 +194,7 @@ def test_scan_partial_parse_failures_noted_in_summary(tmp_path):
     (tmp_path / "package.json").write_text(
         '{"name":"ok","version":"0","dependencies":{"left-pad":"1.3.0"}}'
     )
-    (tmp_path / "mcp.json").write_text("{invalid json !!!")
+    (tmp_path / ".mcp.json").write_text("{invalid json !!!")
     runner = CliRunner()
     result = runner.invoke(
         main,
@@ -209,7 +215,7 @@ def test_scan_parsed_but_empty_manifest_not_reported_as_parse_failure(tmp_path):
     """A manifest that parses cleanly but emits zero refs (an empty
     `package.json`) contributes no graph-projected refs, but it parsed fine.
     The machine-format stderr summary must not claim a parse failure."""
-    (tmp_path / "package.json").write_text("{}")
+    (tmp_path / ".mcp.json").write_text("{}")
     runner = CliRunner()
     result = runner.invoke(
         main,
@@ -227,6 +233,12 @@ def test_scan_parsed_but_empty_manifest_not_reported_as_parse_failure(tmp_path):
 
 
 def test_scan_default_output_reports_no_manifests_when_target_is_empty(tmp_path):
+    # `.claude/settings.local.json` is declared-agent evidence but is not a
+    # registry manifest pattern, so this is a declared agent over a tree with
+    # zero manifests to visit. An *empty* tree declares no agent at all now
+    # (ADR-0044) — see `test_scan_repo_with_no_declaration_reports_no_agent`.
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
     runner = CliRunner()
     result = runner.invoke(
         main,
@@ -255,7 +267,7 @@ def test_repo_default_output_is_inventory_card_with_findings():
     )
     assert result.exit_code == 1, result.output
     # Card sections present.
-    assert "host surface: repository" in result.output
+    assert "host surface: Claude Code" in result.output
     assert "Inventory" in result.output
     assert "Summary" in result.output
     # Inventory tree shows the bundled component, flagged with its advisory id.
@@ -263,7 +275,12 @@ def test_repo_default_output_is_inventory_card_with_findings():
     assert "GHSA-3q26-f695-pp76" in result.output
     # Summary recaps the advisory count; Next guides the user onward.
     assert "advisories: 1" in result.output
+    # `--output-dir`, not `--output`: `--output` errors whenever discovery
+    # resolves more than one agent, so the auto-generated hint must recommend
+    # the sink that works regardless of how many agents this scan finds.
     assert "openaca bom repo --target" in result.output
+    assert "--output-dir boms/" in result.output
+    assert "--output openaca-bom.json" not in result.output
 
 
 def test_scan_verbose_lists_each_manifest_and_matched_component(tmp_path):
@@ -297,6 +314,10 @@ def test_scan_verbose_clean_repo_still_lists_manifests(tmp_path):
     duplicating the stdout inventory card."""
     clean = tmp_path / "clean"
     clean.mkdir()
+    # Declared-agent evidence that is not itself a registry manifest, so the
+    # manifest count stays 1 (ADR-0044: a tree declaring no agent emits nothing).
+    (clean / ".claude").mkdir()
+    (clean / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
     (clean / "package.json").write_text('{"name":"clean","version":"0","dependencies":{}}')
     runner = CliRunner()
     result = runner.invoke(
@@ -376,6 +397,8 @@ def test_endpoint_subcommand_minimal_install_no_findings():
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(config_dir),
             "--format",
@@ -417,6 +440,8 @@ database_specific:
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(config_dir),
             ],
@@ -466,6 +491,8 @@ def test_endpoint_posture_ignores_uninstalled_plugin_manifests(tmp_path):
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "--include-posture",
@@ -511,8 +538,20 @@ def test_endpoint_include_posture_with_no_findings_reports_ran_not_skipped(tmp_p
         ),
         patch("tools.scan.run_posture_rules", lambda *a, **k: []),
     ):
-        ran = runner.invoke(main, ["endpoint", "--config-dir", str(tmp_path), "--include-posture"])
-        skipped = runner.invoke(main, ["endpoint", "--config-dir", str(tmp_path)])
+        ran = runner.invoke(
+            main,
+            [
+                "endpoint",
+                "--kind",
+                "claude-code",
+                "--config-dir",
+                str(tmp_path),
+                "--include-posture",
+            ],
+        )
+        skipped = runner.invoke(
+            main, ["endpoint", "--kind", "claude-code", "--config-dir", str(tmp_path)]
+        )
 
     assert ran.exit_code == 0, ran.output
     assert "posture: 0" in ran.output
@@ -551,6 +590,8 @@ def test_endpoint_posture_flags_unversioned_active_plugin(tmp_path):
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "--include-posture",
@@ -569,6 +610,8 @@ def test_endpoint_subcommand_verbose_lists_resolved_plugins():
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(config_dir),
             "-v",
@@ -609,7 +652,7 @@ def test_endpoint_verbose_non_string_git_commit_sha_does_not_crash(monkeypatch):
         edges=[Edge(parent=root.key, child=plugin.key)],
     )
     graph.validate()
-    monkeypatch.setattr("tools.scan.build_graph", lambda *_args, **_kwargs: graph)
+    monkeypatch.setattr("tools.scan.build_agent_graph", lambda *_args, **_kwargs: graph)
 
     config_dir = REPO_ROOT / "tests" / "fixtures" / "installs" / "minimal"
     runner = CliRunner()
@@ -617,6 +660,8 @@ def test_endpoint_verbose_non_string_git_commit_sha_does_not_crash(monkeypatch):
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(config_dir),
             "-v",
@@ -644,6 +689,8 @@ def test_endpoint_subcommand_project_layers_with_config_dir(tmp_path):
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(config_dir),
             "--project",
@@ -674,6 +721,8 @@ def test_endpoint_subcommand_project_root_detected_via_local_settings_only(tmp_p
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(config_dir),
             "--project",
@@ -697,6 +746,10 @@ def test_endpoint_defaults_to_claude_config_dir_env(tmp_path, monkeypatch):
         json.dumps({"version": 1, "plugins": {}})
     )
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    # Isolate from this machine's real ~/.cursor: Cursor's own default root is
+    # unaffected by CLAUDE_CONFIG_DIR, so a real ~/.cursor would otherwise be
+    # discovered alongside the fixture's Claude Code agent above.
+    monkeypatch.setattr("tools.agent_kinds.cursor.Path.home", lambda: tmp_path / "no-cursor-home")
 
     runner = CliRunner()
     result = runner.invoke(
@@ -736,6 +789,115 @@ def test_endpoint_defaults_to_home_claude_when_env_missing(tmp_path, monkeypatch
     assert "mode=endpoint" in result.output
 
 
+def test_endpoint_config_dir_without_kind_is_a_hard_error(tmp_path):
+    result = CliRunner().invoke(main, ["endpoint", "--config-dir", str(tmp_path)])
+
+    assert result.exit_code != 0
+    assert "--config-dir requires --kind" in result.output
+
+
+def test_endpoint_config_dir_is_rejected_for_a_kind_that_refuses_it(tmp_path):
+    """ADR-0054: a root override is a per-kind capability. Cursor refuses,
+    because a flag naming a root moves one of its three home-derived groups
+    and the output cannot distinguish the result from a correct scan."""
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "cursor", "--config-dir", str(tmp_path)]
+    )
+
+    assert result.exit_code != 0
+    assert "not supported for --kind cursor" in result.output
+    # The refusal names its own reason rather than inheriting a generic one.
+    assert "three places" in result.output
+
+
+def test_endpoint_config_dir_is_accepted_for_a_kind_that_allows_it(tmp_path):
+    """The refusal is per kind, not a property of the flag: Claude Code's
+    runtime relocates its whole root, so naming one fully specifies the target."""
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "claude-code", "--config-dir", str(tmp_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "not supported" not in result.output
+
+
+def test_endpoint_unknown_kind_is_a_hard_error(tmp_path):
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "not-a-real-kind", "--config-dir", str(tmp_path)]
+    )
+
+    assert result.exit_code != 0
+    assert "unknown agent kind" in result.output.lower()
+
+
+def test_endpoint_kind_without_config_dir_resolves_that_kind_s_default_root(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    (fake_home / ".cursor").mkdir(parents=True)
+    monkeypatch.setattr("tools.agent_kinds.cursor.Path.home", lambda: fake_home)
+
+    result = CliRunner().invoke(main, ["endpoint", "--kind", "cursor", "-v"])
+
+    assert result.exit_code == 0, result.output
+    assert f"config_dir={fake_home / '.cursor'}" in result.output
+
+
+def test_endpoint_default_discovery_finds_both_claude_code_and_cursor(tmp_path, monkeypatch):
+    """No `--kind`/`--config-dir` at all: every installed kind whose own
+    default root exists is discovered from one invocation."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".cursor").mkdir(parents=True)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("tools.scan.Path.home", lambda: fake_home)
+
+    result = CliRunner().invoke(main, ["endpoint", "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert {a["kind"] for a in doc["agents"]} == {"claude-code", "cursor"}
+
+
+def test_endpoint_default_discovery_shared_skill_finding_reports_once_per_agent(
+    tmp_path, monkeypatch
+):
+    """Task 9 Step 6's decision, on the finding side: Cursor's `.claude/*`
+    compat read means a skill under `~/.claude/skills/` is genuinely
+    composed by both agents, so a posture finding on it surfaces once per
+    agent — two findings, one per kind — not deduplicated across agents and
+    not doubled within either agent's own scan."""
+    fake_home = tmp_path / "home"
+    skill_dir = fake_home / ".claude" / "skills" / "shared-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: shared-skill\ndescription: Shared between both kinds\n"
+        "allowed-tools: Bash(git:*)\n---\nRun the shared workflow.\n",
+        encoding="utf-8",
+    )
+    (fake_home / ".cursor").mkdir(parents=True)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("tools.scan.Path.home", lambda: fake_home)
+
+    from unittest.mock import patch
+
+    with patch(
+        "tools.scan._load_osv_with_overlays",
+        lambda refs, *, progress=None: ([], [], 0, {}),
+    ):
+        result = CliRunner().invoke(main, ["endpoint", "--include-posture", "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert {a["kind"] for a in doc["agents"]} == {"claude-code", "cursor"}
+    skill_findings = [
+        f
+        for f in doc["findings"]
+        if f["finding_type"] == "posture"
+        and f["rule_id"] == "openaca-posture-skill-executable-tool"
+    ]
+    assert len(skill_findings) == 2
+    assert {f["agent"]["kind"] for f in skill_findings} == {"claude-code", "cursor"}
+
+
 def test_endpoint_omits_project_by_default_and_emits_note(tmp_path, monkeypatch):
     """Without --project, the endpoint scan does NOT include project
     context, and emits an unconditional note telling the tester how to
@@ -762,6 +924,10 @@ def test_endpoint_omits_project_by_default_and_emits_note(tmp_path, monkeypatch)
     # guidance is a Next action (the legacy stderr note is verbose/non-text only).
     assert "project: not included" in result.output
     assert "include project-local config" in result.output
+    # `--output-dir`, not `--output`: see the equivalent `repo`-mode assertion
+    # in test_repo_default_output_is_inventory_card_with_findings.
+    assert "openaca bom endpoint --output-dir boms/" in result.output
+    assert "--output openaca-bom.json" not in result.output
     assert "--project" in result.output
 
 
@@ -997,6 +1163,8 @@ def test_endpoint_subcommand_queries_osv_by_default(tmp_path):
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "-v",
@@ -1051,7 +1219,7 @@ def test_endpoint_subcommand_uses_osv_and_bundled_overlays_by_default(tmp_path):
             {
                 "package": {"ecosystem": "npm", "name": "@cyanheads/git-mcp-server"},
                 "ranges": [
-                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.1.5"}]}
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.2.3"}]}
                 ],
             }
         ],
@@ -1066,6 +1234,8 @@ def test_endpoint_subcommand_uses_osv_and_bundled_overlays_by_default(tmp_path):
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "--format",
@@ -1076,7 +1246,7 @@ def test_endpoint_subcommand_uses_osv_and_bundled_overlays_by_default(tmp_path):
 
     assert result.exit_code == 1, result.output
     assert "GHSA-3q26-f695-pp76" in result.output
-    assert "taxonomies: owasp_agentic_top10=asi02,asi05" in result.output
+    assert "owasp-asi: ASI02, ASI05  [owasp-agentic-top-10-2026]" in result.output
     assert "evidence_level: confirmed" in result.output
 
 
@@ -1119,6 +1289,8 @@ def test_endpoint_subcommand_verbose_lists_queried_purls_and_skips(tmp_path):
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "-v",
@@ -1244,7 +1416,8 @@ def test_repo_subcommand_verbose_renders_inventory_tree(tmp_path):
         )
 
     assert result.exit_code == 0, result.output
-    assert f"repo {tmp_path}" in result.output
+    # The declared agent, not the scan path, roots the tree.
+    assert "\nClaude Code\n" in result.output
     assert "plugin/demo-plugin@1.0.0" in result.output
     assert "package deps/ (1)" in result.output
     assert "lodash@4.17.20" in result.output
@@ -1283,6 +1456,8 @@ def test_endpoint_subcommand_federate_osv_verbose_no_queryable_refs(tmp_path):
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "-v",
@@ -1312,6 +1487,8 @@ def test_endpoint_subcommand_federate_osv_failure_prints_warning(tmp_path, capfd
             main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
             ],
@@ -1354,6 +1531,8 @@ def test_endpoint_verbose_shows_per_plugin_tier2_coverage(tmp_path):
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(tmp_path),
             "-v",
@@ -1389,6 +1568,8 @@ def test_endpoint_verbose_shows_manifest_fallback_line(tmp_path):
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(tmp_path),
             "-v",
@@ -1439,6 +1620,8 @@ def test_bundled_breakdown_excludes_tier2_lockfile_refs(tmp_path):
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(tmp_path),
             "-v",
@@ -1471,6 +1654,8 @@ def test_endpoint_verbose_lists_direct_skills_individually(tmp_path):
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(tmp_path),
             "-v",
@@ -1502,6 +1687,8 @@ def test_endpoint_verbose_omits_direct_listing_when_no_direct_components(tmp_pat
         main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(tmp_path),
             "-v",
@@ -1627,6 +1814,36 @@ def test_scan_format_json_produces_parseable_document(tmp_path):
     assert "stats" in parsed
 
 
+def test_scan_format_json_carries_overlay_taxonomies():
+    """The JSON envelope surfaces overlay taxonomies for an overlaid finding."""
+    runner = CliRunner()
+    result = runner.invoke(
+        main,
+        [
+            "repo",
+            "--target",
+            str(FIXTURES / "repos" / "exposed-mcp"),
+            "--format",
+            "json",
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    output = result.output
+    start = output.index("{")
+    parsed = None
+    for end in range(len(output), start, -1):
+        try:
+            parsed = json.loads(output[start:end])
+            break
+        except json.JSONDecodeError:
+            continue
+    assert parsed is not None
+
+    overlaid = [f for f in parsed["findings"] if f.get("id") == "GHSA-3q26-f695-pp76"]
+    assert overlaid, parsed["findings"]
+    assert overlaid[0]["taxonomies"]["owasp_agentic_top10"] == ["asi02", "asi05"]
+
+
 def test_repo_scanner_skillspector_adds_external_findings(tmp_path, monkeypatch):
     skill_dir = tmp_path / ".claude" / "skills" / "deploy-helper"
     skill_dir.mkdir(parents=True)
@@ -1639,7 +1856,7 @@ def test_repo_scanner_skillspector_adds_external_findings(tmp_path, monkeypatch)
         encoding="utf-8",
     )
 
-    def fake_collect(refs, *, progress=None):
+    def fake_collect(refs, *, progress=None, agent_kind=None):
         from tools.observations.finding import ObservationFinding
         from tools.observations.skillspector import SkillSpectorFindings
         from tools.posture.finding import PostureFinding, Standards
@@ -1750,7 +1967,7 @@ def test_repo_scanner_skillspector_reports_progress_for_text_output(tmp_path, mo
         encoding="utf-8",
     )
 
-    def fake_collect(_refs, *, progress=None):
+    def fake_collect(_refs, *, progress=None, agent_kind=None):
         from tools.observations.skillspector import SkillSpectorFindings
 
         assert progress is not None
@@ -1787,7 +2004,7 @@ def test_repo_scanner_skillspector_missing_command_aborts(tmp_path, monkeypatch)
         encoding="utf-8",
     )
 
-    def missing_collect(_refs, *, progress=None):
+    def missing_collect(_refs, *, progress=None, agent_kind=None):
         from tools.observations.skillspector import SkillSpectorCommandNotFound
 
         raise SkillSpectorCommandNotFound("SkillSpector command not found: skillspector")
@@ -1818,6 +2035,10 @@ def test_repo_scanner_skillspector_missing_command_aborts_no_skills(tmp_path, mo
     import shutil
 
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    # A declared agent with no skill refs — an empty tree declares no agent and
+    # would return before the scanner is probed at all.
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
 
     result = CliRunner().invoke(
         main,
@@ -1918,6 +2139,8 @@ def test_repo_software_dep_in_non_plugin_repo_is_suppressed(tmp_path):
     (GITHUB_ACTIONS auto-promotion is suppressed by the autouse fixture in
     conftest.py — the footer only renders in `text` format.)
     """
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
     (tmp_path / "package.json").write_text(
         json.dumps(
             {
@@ -2085,3 +2308,1048 @@ def test_agent_child_mcp_edge_preserved_in_graph_backed_bom():
     doc = build_agent_bom([], target_type="endpoint", target="x", graph=graph).to_cyclonedx()
     deps = {d["ref"]: d["dependsOn"] for d in doc["dependencies"]}
     assert deps[agent_node.key] == [mcp_node.key]
+
+
+def test_scan_endpoint_json_contains_triage_contract_fields(tmp_path):
+    cache_dir = tmp_path / "cache" / "vuln-plugin" / "1.0.0"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "vuln-plugin", "version": "1.0.0"},
+                    "node_modules/@cyanheads/git-mcp-server": {"version": "1.1.0"},
+                },
+            }
+        )
+    )
+    (tmp_path / "settings.json").write_text(json.dumps({"enabledPlugins": {"vuln-plugin@m": True}}))
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "plugins": {
+                    "vuln-plugin@m": [
+                        {"scope": "user", "version": "1.0.0", "installPath": str(cache_dir)}
+                    ]
+                },
+            }
+        )
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    finding = output["findings"][0]
+    assert finding["finding_type"] == "vulnerability"
+    assert finding["component"]["type"] == "package"
+    assert finding["component"]["name"] == "@cyanheads/git-mcp-server"
+    assert finding["matched_advisory"]["id"] == "GHSA-3q26-f695-pp76"
+    assert finding["severity"] == "UNKNOWN"
+    assert finding["fixed_in"] == "1.2.3"
+    assert finding["component_path"][0] == {"type": "plugin", "name": "vuln-plugin"}
+    assert finding["declared_by"]["path"].endswith("package-lock.json")
+    assert output["target"]["host_surface"] == "Claude Code"
+
+
+def test_scan_endpoint_report_shortcut_writes_markdown_and_keeps_scan_exit(tmp_path):
+    cache_dir = tmp_path / "cache" / "vuln-plugin" / "1.0.0"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "vuln-plugin", "version": "1.0.0"},
+                    "node_modules/@cyanheads/git-mcp-server": {"version": "1.1.0"},
+                },
+            }
+        )
+    )
+    (tmp_path / "settings.json").write_text(json.dumps({"enabledPlugins": {"vuln-plugin@m": True}}))
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "plugins": {
+                    "vuln-plugin@m": [
+                        {"scope": "user", "version": "1.0.0", "installPath": str(cache_dir)}
+                    ]
+                },
+            }
+        )
+    )
+    report_path = tmp_path / "report.md"
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(tmp_path),
+            "--report",
+            "exposure",
+            "--format",
+            "markdown",
+            "--output",
+            str(report_path),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    report = report_path.read_text(encoding="utf-8")
+    assert "# OpenACA Exposure Report" in report
+    assert "vuln-plugin" in report
+    assert "`upgrade`" in report
+
+
+def test_scan_report_rejects_markdown_without_report(tmp_path):
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(tmp_path),
+            "--format",
+            "markdown",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "--format markdown is only supported with --report exposure" in result.output
+
+
+def test_scan_report_ignores_github_actions_auto_promotion(tmp_path, monkeypatch):
+    """`--report exposure` without `--format` must still default to the text
+    report even when GITHUB_ACTIONS=true — the `github` auto-promotion in
+    `_apply_group_opts` would otherwise turn the advertised default report
+    into a hard `--format github` rejection in CI."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(tmp_path),
+            "--report",
+            "exposure",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Exposure report" in result.output
+    assert "does not support --format github" not in result.output
+
+
+# ── Per-agent scan pipeline (ADR-0047) ──────────────────────────────────────
+
+
+def test_scan_json_carries_agents_and_per_finding_agent(tmp_path):
+    root = tmp_path / ".claude"
+    root.mkdir()
+    (root / ".mcp.json").write_text(
+        '{"mcpServers": {"gh": {"command": "npx", "args": ["-y", "@x/gh@1.0.0"]}}}',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "claude-code", "--config-dir", str(root), "--format", "json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)  # ONE document, still json.load-able
+    assert doc["agents"] == [
+        {
+            "kind": "claude-code",
+            "agent_id": None,
+            "source": "installed",
+            "coverage": "complete",
+            "host_surface": "Claude Code",
+        }
+    ]
+    assert doc["target"]["host_surface"] == "Claude Code"
+    for finding in doc["findings"]:
+        assert finding["agent"] == {"kind": "claude-code", "agent_id": None}
+
+
+def test_scan_reports_a_zero_component_agent(tmp_path):
+    root = tmp_path / ".claude"
+    root.mkdir()
+
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "claude-code", "--config-dir", str(root), "--format", "json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["findings"] == []
+    assert len(doc["agents"]) == 1  # the agent exists even with nothing configured
+
+
+def test_a_non_boolean_enabled_plugins_value_downgrades_coverage(tmp_path):
+    """A non-boolean `enabledPlugins.<key>` value (e.g. `"true"` as a string)
+    is never treated as `True`, so the plugin it names is silently omitted
+    from composition — a dropped component, not just a note, so it must lower
+    `composition_coverage` rather than leave it `complete`."""
+    root = tmp_path / ".claude"
+    root.mkdir()
+    (root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"demo@m": "true"}}), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "claude-code", "--config-dir", str(root), "--format", "json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["agents"][0]["coverage"] == "partial"
+
+
+def test_a_plugin_declared_surface_naming_a_missing_directory_downgrades_coverage(tmp_path):
+    """A plugin manifest's `commands`/`skills`/`agents` field naming a directory
+    that does not exist (or is not a directory) means that whole declared
+    surface could not be inventoried — a dropped component, not just a note —
+    so it must lower `composition_coverage` rather than leave it `complete`."""
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    (install_path / ".claude-plugin").mkdir(parents=True)
+    (install_path / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "plugin", "commands": "missing-commands"})
+    )
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(install_root),
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["agents"][0]["coverage"] == "partial"
+
+
+def test_scan_prints_one_card_per_agent(monkeypatch, tmp_path):
+    from tests.fixtures.agent_kinds import register_synthetic_kind
+
+    register_synthetic_kind(monkeypatch, agent_ids=["a", "b"])
+
+    result = CliRunner().invoke(
+        main, ["endpoint", "--kind", "synthetic", "--config-dir", str(tmp_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("host surface: Synthetic a") == 1
+    assert result.output.count("host surface: Synthetic b") == 1
+    # One scan-wide Summary, not one per card.
+    assert result.output.count("Summary") == 1
+
+
+def test_scan_repo_with_no_declaration_reports_no_agent(tmp_path):
+    (tmp_path / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "declares no agent" in result.output
+
+
+def test_scan_repo_with_no_declaration_still_writes_valid_sarif(tmp_path):
+    """`action.yml` always passes `--sarif` and publishes the path as an output
+    unconditionally, regardless of whether the repo declares an agent — so a
+    zero-agent repo must still leave a valid (empty) SARIF file behind, not
+    skip the write and leave the published path dangling."""
+    (tmp_path / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+    sarif_out = tmp_path / "out.sarif"
+
+    result = CliRunner().invoke(
+        main, ["repo", "--target", str(tmp_path), "--sarif", str(sarif_out)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "declares no agent" in result.output
+    sarif = json.loads(sarif_out.read_text())
+    assert sarif["runs"][0]["results"] == []
+
+
+def test_scan_endpoint_with_no_installed_agent_still_writes_valid_sarif(monkeypatch, tmp_path):
+    from tests.fixtures.agent_kinds import register_synthetic_kind
+
+    register_synthetic_kind(monkeypatch, agent_ids=[])
+    sarif_out = tmp_path / "out.sarif"
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "synthetic",
+            "--config-dir",
+            str(tmp_path),
+            "--sarif",
+            str(sarif_out),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "no installed agent found" in result.output
+    sarif = json.loads(sarif_out.read_text())
+    assert sarif["runs"][0]["results"] == []
+
+
+def test_scan_repo_with_no_declaration_emits_valid_json(tmp_path):
+    """Before this fix, the zero-agent early return only covered `--sarif`
+    (see the sibling `_still_writes_valid_sarif` test above) — a machine sink
+    like `--format json` was left with nothing written to stdout, which is not
+    parseable as the single JSON document machine consumers expect."""
+    (tmp_path / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["findings"] == []
+    assert doc["agents"] == []
+    assert "target" not in doc
+
+
+def test_scan_endpoint_with_no_installed_agent_emits_valid_exposure_report(monkeypatch, tmp_path):
+    from tests.fixtures.agent_kinds import register_synthetic_kind
+
+    register_synthetic_kind(monkeypatch, agent_ids=[])
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "synthetic",
+            "--config-dir",
+            str(tmp_path),
+            "--report",
+            "exposure",
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["cards"] == []
+
+
+def test_scan_repo_reports_declared_agent_with_repo_shaped_target(tmp_path):
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text(
+        '{"permissions": {"allow": ["Bash(git:*)"]}}', encoding="utf-8"
+    )
+    (tmp_path / ".mcp.json").write_text(
+        '{"mcpServers": {"gh": {"command": "npx", "args": ["-y", "@x/gh@1.0.0"]}}}',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        main,
+        ["repo", "--target", str(tmp_path), "--include-posture", "--format", "json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["agents"] == [
+        {
+            "kind": "claude-code",
+            "agent_id": None,
+            "source": "declared",
+            "coverage": "complete",
+            "host_surface": "Claude Code",
+        }
+    ]
+    assert doc["target"]["rows"] == [
+        {"label": "path", "value": str(tmp_path)},
+        {"label": "coverage", "value": "complete"},
+    ]
+    assert doc["stats"]["parse_failed"] == 0
+    for finding in doc["findings"]:
+        assert finding.get("agent") == {"kind": "claude-code", "agent_id": None}
+
+
+def test_scan_repo_downgrades_coverage_on_a_repo_parse_failure(tmp_path):
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text("not json", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["agents"][0]["coverage"] == "partial"
+    assert doc["stats"]["parse_failed"] == 1
+
+
+def test_scan_repo_cursor_declared_units_stop_at_the_traversal_depth_limit(tmp_path):
+    """`scan repo`'s declared-agent `stats.units`/`stats.parse_failed` are a
+    direct pass-through of `parse_repo_grouped`'s `(n_found, n_failed)`
+    (`tools/scan.py:750-777`). A command/subagent past the resolvers' 10-
+    segment traversal limit (`tools/cursor_commands.py`,
+    `tools/cursor_subagents.py`) must not inflate that count — pin it at the
+    scan-stat level, not just the registry level."""
+    current = tmp_path / ".cursor" / "commands"
+    for i in range(10):
+        current = current / f"d{i}"
+    current.mkdir(parents=True)
+    (current / "deploy.md").write_text("deploy", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert {a["kind"] for a in doc["agents"]} == {"cursor"}
+    assert doc["stats"]["units"] == 0
+    assert doc["stats"]["parse_failed"] == 0
+
+
+def test_scan_repo_text_keeps_the_manifest_grouped_inventory_tree(tmp_path):
+    # `scan repo` renders `render_repo_inventory_tree` — grouped by manifest,
+    # rooted at the scanned path — not the endpoint composition tree. The agent
+    # loop must select the renderer per composition source.
+    skill = tmp_path / ".claude" / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: d\n---\n", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--no-color"])
+
+    assert result.exit_code == 0, result.output
+    assert ".claude/skills/deploy/SKILL.md" in result.output
+
+
+def test_scan_repo_stats_keep_the_manifest_unit_count(tmp_path):
+    # The walk that produced `unit_count` moved into `_agent_scan_prep`; it must
+    # still reach `ScanStats`, or the summary line loses its manifest count.
+    skill = tmp_path / ".claude" / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: d\n---\n", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--format", "json"])
+
+    doc = json.loads(result.stdout)
+    assert doc["stats"]["unit"] == "manifest"
+    assert doc["stats"]["units"] >= 1
+
+
+def test_scan_endpoint_stats_keep_the_active_plugin_unit_label(tmp_path):
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main,
+        ["endpoint", "--kind", "claude-code", "--config-dir", str(tmp_path), "--format", "json"],
+    )
+
+    doc = json.loads(result.stdout)
+    assert doc["stats"]["unit"] == "active plugin"
+
+
+def test_exposure_report_carries_agents(tmp_path):
+    # An exposure report is a machine document (ADR-0047), so a zero-component
+    # agent must appear in it too.
+    root = tmp_path / ".claude"
+    root.mkdir()
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(root),
+            "--report",
+            "exposure",
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["report_type"] == "exposure"
+    assert report["agents"] == [
+        {
+            "kind": "claude-code",
+            "agent_id": None,
+            "source": "installed",
+            "coverage": "complete",
+            "host_surface": "Claude Code",
+        }
+    ]
+
+
+def test_scan_repo_counts_a_shared_parse_failure_once_across_same_kind_agents(
+    monkeypatch, tmp_path
+):
+    # Two declared agents of the same synthetic kind share one `scan_root`. One
+    # malformed manifest in that root must contribute exactly one parse failure
+    # scan-wide, not one per agent discovered there.
+    from dataclasses import replace
+
+    import tools.agent_kinds as agent_kinds
+    from tests.fixtures.agent_kinds import register_synthetic_kind
+    from tools.parsers import REGISTRY
+
+    kind = register_synthetic_kind(monkeypatch, agent_ids=["a", "b"])
+    kind = replace(kind, manifest_patterns=tuple(REGISTRY))
+    monkeypatch.setattr(agent_kinds, "REGISTRY", (kind,))
+
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text("not json", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert len(doc["agents"]) == 2
+    assert doc["stats"]["parse_failed"] == 1
+    assert all(agent["coverage"] == "partial" for agent in doc["agents"])
+
+
+def test_scan_repo_two_different_kinds_do_not_double_count_shared_manifests(monkeypatch, tmp_path):
+    """Task 9 Step 5 regression: `scan.py` used to key scan-wide totals on
+    `(scan_root, kind.manifest_patterns)`, so two *different* kinds sharing
+    the five host-agnostic dependency manifests counted one malformed
+    `package.json` as `parse_failed == 2`. Each kind's own subset (not
+    exercised here) stays correct — this pins the scan-wide total."""
+    import tools.agent_kinds as agent_kinds
+    from tools.agent_kinds import AgentInstance, AgentKind, DiscoveryContext
+    from tools.graph import Graph, Node
+    from tools.parsers import HOST_AGNOSTIC_REGISTRY, ManifestPattern
+
+    def make_kind(kind_id: str) -> AgentKind:
+        # Each kind's own distinct extra pattern makes `manifest_patterns`
+        # differ *by kind* while still sharing the host-agnostic patterns —
+        # the same shape as claude-code's REGISTRY vs cursor's own registry.
+        # Two kinds with byte-identical `manifest_patterns` would dedupe by
+        # accident under the old `(scan_root, kind.manifest_patterns)` key
+        # and not exercise the regression at all.
+        own_pattern = ManifestPattern(f"{kind_id}-only.json", lambda _p: [])
+
+        def discover(ctx: DiscoveryContext) -> list[AgentInstance]:
+            if ctx.scan_root is None:
+                return []
+            return [
+                AgentInstance(
+                    kind_id=kind_id,
+                    display_name=kind_id,
+                    source="declared",
+                    root_label=kind_id,
+                    coverage_baseline="complete",
+                    scan_root=ctx.scan_root,
+                )
+            ]
+
+        def compose(agent, *, include_gitignored=False, warnings=None) -> Graph:
+            root = Node(key=agent.bom_ref, kind="target", ref=None)
+            return Graph(nodes={root.key: root})
+
+        return AgentKind(
+            id=kind_id,
+            display_name=kind_id,
+            cardinality="singleton",
+            root_label=kind_id,
+            coverage_baseline={"installed": "complete", "declared": "complete"},
+            discover=discover,
+            compose=compose,
+            manifest_patterns=(*HOST_AGNOSTIC_REGISTRY, own_pattern),
+        )
+
+    monkeypatch.setattr(agent_kinds, "REGISTRY", (make_kind("kind-a"), make_kind("kind-b")))
+    (tmp_path / "package.json").write_text("not json", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(tmp_path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert len(doc["agents"]) == 2
+    # One malformed file shared by both kinds — one scan-wide failure, not
+    # one per kind that declares it.
+    assert doc["stats"]["parse_failed"] == 1
+
+
+def test_scan_repo_two_kinds_sharing_a_component_each_report_the_finding(monkeypatch, tmp_path):
+    """Task 9 Step 6 decision, pinned: a component reachable by two agents
+    yields one finding per agent, not a deduplicated single finding — two
+    agents genuinely both expose the risk, and each agent's own card is
+    where it shows. No shipped kind shares a reachable file today (Cursor's
+    `.claude/*` compat read is gated separately), so this pins the decision
+    with two kinds independently composing the same vulnerable manifest."""
+    import shutil
+
+    import tools.agent_kinds as agent_kinds
+    from tools.agent_kinds import AgentInstance, AgentKind, DiscoveryContext
+    from tools.graph_build import build_rooted_graph
+
+    fixture = FIXTURES / "repos" / "exposed-mcp"
+    scan_root = tmp_path / "repo"
+    shutil.copytree(fixture, scan_root)
+
+    def make_kind(kind_id: str) -> AgentKind:
+        def discover(ctx: DiscoveryContext) -> list[AgentInstance]:
+            if ctx.scan_root is None:
+                return []
+            return [
+                AgentInstance(
+                    kind_id=kind_id,
+                    display_name=kind_id,
+                    source="declared",
+                    root_label=kind_id,
+                    coverage_baseline="complete",
+                    scan_root=ctx.scan_root,
+                )
+            ]
+
+        def compose(agent, *, include_gitignored=False, warnings=None):
+            return build_rooted_graph(
+                agent.scan_root,
+                "repo",
+                root_key=agent.bom_ref,
+                root_label=kind_id,
+                include_gitignored=include_gitignored,
+                warnings=warnings,
+            )
+
+        return AgentKind(
+            id=kind_id,
+            display_name=kind_id,
+            cardinality="singleton",
+            root_label=kind_id,
+            coverage_baseline={"installed": "complete", "declared": "complete"},
+            discover=discover,
+            compose=compose,
+        )
+
+    monkeypatch.setattr(agent_kinds, "REGISTRY", (make_kind("kind-a"), make_kind("kind-b")))
+
+    result = CliRunner().invoke(main, ["repo", "--target", str(scan_root), "--format", "json"])
+
+    assert result.exit_code == 1, result.output
+    doc = json.loads(result.stdout)
+    ghsa_findings = [f for f in doc["findings"] if f["id"] == "GHSA-3q26-f695-pp76"]
+    assert len(ghsa_findings) == 2
+    assert {f["agent"]["kind"] for f in ghsa_findings} == {"kind-a", "kind-b"}
+
+
+def test_scan_bom_reads_ndjson_from_bom_endpoint(monkeypatch, tmp_path):
+    from tests.fixtures.agent_kinds import register_synthetic_kind
+    from tools.bom_cli import main as bom_main
+
+    register_synthetic_kind(monkeypatch, agent_ids=["a", "b"])
+    ndjson = (
+        CliRunner()
+        .invoke(bom_main, ["endpoint", "--kind", "synthetic", "--config-dir", str(tmp_path)])
+        .output
+    )
+    path = tmp_path / "boms.ndjson"
+    path.write_text(ndjson, encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["bom", "--input", str(path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.stdout)["agents"]) == 2
+
+
+def test_scan_bom_keeps_each_legacy_document_s_own_target(tmp_path):
+    # Two stored 0.4 documents with distinct `openaca:target` values — each card
+    # must report the target embedded in *its own* document, not whichever
+    # document the loading loop last read.
+    def _legacy_doc(target: str) -> dict:
+        return {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "metadata": {
+                "properties": [
+                    {"name": "openaca:target_type", "value": "endpoint"},
+                    {"name": "openaca:target", "value": target},
+                ]
+            },
+            "components": [],
+        }
+
+    path = tmp_path / "boms.ndjson"
+    path.write_text(
+        json.dumps(_legacy_doc("/one")) + "\n" + json.dumps(_legacy_doc("/two")) + "\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(main, ["bom", "--input", str(path)])
+
+    assert result.exit_code == 0, result.output
+    assert "endpoint /one" in result.output
+    assert "endpoint /two" in result.output
+
+
+def test_scan_bom_preserves_legacy_graph_for_machine_output(tmp_path):
+    """A graph-backed 0.4 BOM has `metadata.component.bom-ref ==
+    "openaca:target"` (the legacy logical target key), not an agent-rooted
+    `root/...` key, so `agent_info_from_cyclonedx` returns None for it and
+    `scan_bom` has no agent to key the reconstructed graph under. The JSON,
+    SARIF, github, and exposure paths all resolve a finding's lineage via
+    `graphs`, not the singular `graph` — the graph must still be registered
+    (under the (None, None) key) or those paths lose `attributed_to` even
+    though the graph round-tripped successfully for the text card.
+    """
+    from tools.bom import build_agent_bom
+    from tools.component_ref import ComponentRef
+    from tools.graph import Edge, Graph, Node
+
+    plugin_ref = ComponentRef(
+        name="vuln-bundle",
+        version="1.0.0",
+        component_identity="plugin/vuln-bundle",
+        source_manifest=".claude-plugin/plugin.json",
+        source_locator="$",
+        extra={"component_type": "plugin"},
+    )
+    pkg_ref = ComponentRef(
+        ecosystem="npm",
+        name="@cyanheads/git-mcp-server",
+        version="1.1.0",
+        component_identity="package/npm/@cyanheads/git-mcp-server",
+        source_manifest="package-lock.json",
+        source_locator="$.packages",
+    )
+    root = Node(key="openaca:target", kind="target", ref=None)
+    plugin_node = Node(key="plugin#0", kind="plugin", ref=plugin_ref)
+    pkg_node = Node(key="package#0", kind="package", ref=pkg_ref)
+    graph = Graph(
+        nodes={root.key: root, plugin_node.key: plugin_node, pkg_node.key: pkg_node},
+        edges=[
+            Edge(parent=root.key, child=plugin_node.key),
+            Edge(parent=plugin_node.key, child=pkg_node.key),
+        ],
+    )
+    graph.validate()
+
+    doc = build_agent_bom([], target_type="endpoint", target="x", graph=graph).to_cyclonedx()
+    path = tmp_path / "legacy.bom.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, ["bom", "--input", str(path), "--format", "json", "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    (finding,) = [f for f in output["findings"] if f["id"] == "GHSA-3q26-f695-pp76"]
+    assert finding["attributed_to"] == "plugin/vuln-bundle@1.0.0"
+
+
+def test_scan_bom_sums_unit_counts_across_documents(tmp_path):
+    # Two documents (one per agent) each carrying their own
+    # openaca:source_unit_count — the reported total must cover both agents'
+    # units, not just the first document's, and the shared label is kept.
+    def _doc(count: int) -> dict:
+        return {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "metadata": {
+                "properties": [
+                    {"name": "openaca:source_unit_count", "value": str(count)},
+                    {"name": "openaca:source_unit_label", "value": "manifest"},
+                ]
+            },
+            "components": [],
+        }
+
+    path = tmp_path / "boms.ndjson"
+    path.write_text(f"{json.dumps(_doc(3))}\n{json.dumps(_doc(5))}\n", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["bom", "--input", str(path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    stats = json.loads(result.stdout)["stats"]
+    assert stats["units"] == 8
+    assert stats["unit"] == "manifest"
+
+
+def test_scan_bom_rejects_a_non_object_ndjson_line(tmp_path):
+    path = tmp_path / "boms.ndjson"
+    path.write_text('{"bomFormat": "CycloneDX", "components": []}\n[1, 2]\n', encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["bom", "--input", str(path), "--format", "json"])
+
+    assert result.exit_code != 0
+    assert "boms.ndjson:2" in result.output + str(result.exception)
+
+
+def test_scan_bom_accepts_an_empty_snapshot(tmp_path):
+    # `openaca bom endpoint`/`bom repo` write nothing to stdout when zero
+    # agents resolve, so redirecting that output produces an empty file. That
+    # is a valid zero-agent snapshot, not malformed input.
+    path = tmp_path / "boms.ndjson"
+    path.write_text("", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, ["bom", "--input", str(path), "--format", "json", "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.stdout)
+    assert doc["findings"] == []
+    assert doc["agents"] == []
+
+
+def test_scan_bom_keeps_legacy_graphs_distinct_per_document(tmp_path):
+    # Two graph-backed 0.4 documents both have `agent_info_from_cyclonedx() is
+    # None` (the legacy root key isn't agent-rooted), so both would key the
+    # `graphs` map under the same (None, None) entry. The second document's
+    # graph must not silently overwrite the first's and mis-attribute its
+    # findings — the attribution should be dropped for both rather than wrong
+    # for one of them.
+    from tools.bom import build_agent_bom
+    from tools.component_ref import ComponentRef
+    from tools.graph import Edge, Graph, Node
+
+    def _legacy_graph_doc(plugin_id: str, pkg_name: str, pkg_version: str) -> dict:
+        plugin_ref = ComponentRef(
+            name=plugin_id,
+            version="1.0.0",
+            component_identity=f"plugin/{plugin_id}",
+            source_manifest=".claude-plugin/plugin.json",
+            source_locator="$",
+            extra={"component_type": "plugin"},
+        )
+        pkg_ref = ComponentRef(
+            ecosystem="npm",
+            name=pkg_name,
+            version=pkg_version,
+            component_identity=f"package/npm/{pkg_name}",
+            source_manifest="package-lock.json",
+            source_locator="$.packages",
+        )
+        root = Node(key="openaca:target", kind="target", ref=None)
+        plugin_node = Node(key="plugin#0", kind="plugin", ref=plugin_ref)
+        pkg_node = Node(key="package#0", kind="package", ref=pkg_ref)
+        graph = Graph(
+            nodes={root.key: root, plugin_node.key: plugin_node, pkg_node.key: pkg_node},
+            edges=[
+                Edge(parent=root.key, child=plugin_node.key),
+                Edge(parent=plugin_node.key, child=pkg_node.key),
+            ],
+        )
+        graph.validate()
+        return build_agent_bom([], target_type="endpoint", target="x", graph=graph).to_cyclonedx()
+
+    doc_a = _legacy_graph_doc("bundle-a", "@cyanheads/git-mcp-server", "1.1.0")
+    doc_b = _legacy_graph_doc("bundle-b", "mcp-remote", "0.1.0")
+    path = tmp_path / "boms.ndjson"
+    path.write_text(f"{json.dumps(doc_a)}\n{json.dumps(doc_b)}\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, ["bom", "--input", str(path), "--format", "json", "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 0, result.output
+    findings = json.loads(result.stdout)["findings"]
+    finding_ids = {f["id"] for f in findings}
+    assert finding_ids == {"GHSA-3q26-f695-pp76", "GHSA-6xpm-ggf7-wc3p"}
+    for finding in findings:
+        assert "attributed_to" not in finding
+
+
+def test_scan_bom_drops_ambiguous_graph_for_mixed_legacy_graph_and_flat_documents(tmp_path):
+    # One graph-backed legacy document (agent_info is None, so it keys the
+    # `graphs` map under (None, None)) alongside one flat legacy document,
+    # which also carries the (None, None) key despite having no graph of its
+    # own. The flat document's findings must not inherit the graph document's
+    # unrelated attribution — that would previously happen because the
+    # ambiguity check only fired when a *second graph* showed up, not when a
+    # graphless document shared the same key.
+    from tools.bom import build_agent_bom
+    from tools.component_ref import ComponentRef
+    from tools.graph import Edge, Graph, Node
+
+    plugin_ref = ComponentRef(
+        name="bundle-a",
+        version="1.0.0",
+        component_identity="plugin/bundle-a",
+        source_manifest=".claude-plugin/plugin.json",
+        source_locator="$",
+        extra={"component_type": "plugin"},
+    )
+    pkg_ref = ComponentRef(
+        ecosystem="npm",
+        name="@cyanheads/git-mcp-server",
+        version="1.1.0",
+        component_identity="package/npm/@cyanheads/git-mcp-server",
+        source_manifest="package-lock.json",
+        source_locator="$.packages",
+    )
+    root = Node(key="openaca:target", kind="target", ref=None)
+    plugin_node = Node(key="plugin#0", kind="plugin", ref=plugin_ref)
+    pkg_node = Node(key="package#0", kind="package", ref=pkg_ref)
+    graph = Graph(
+        nodes={root.key: root, plugin_node.key: plugin_node, pkg_node.key: pkg_node},
+        edges=[
+            Edge(parent=root.key, child=plugin_node.key),
+            Edge(parent=plugin_node.key, child=pkg_node.key),
+        ],
+    )
+    graph.validate()
+    graph_doc = build_agent_bom([], target_type="endpoint", target="x", graph=graph).to_cyclonedx()
+
+    flat_doc = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "components": [
+            {
+                "type": "library",
+                "bom-ref": "npm:mcp-remote@0.1.0",
+                "name": "mcp-remote",
+                "version": "0.1.0",
+                "purl": "pkg:npm/mcp-remote@0.1.0",
+            }
+        ],
+    }
+
+    path = tmp_path / "boms.ndjson"
+    path.write_text(f"{json.dumps(graph_doc)}\n{json.dumps(flat_doc)}\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main, ["bom", "--input", str(path), "--format", "json", "--fail-on", "none"]
+    )
+
+    assert result.exit_code == 0, result.output
+    findings = json.loads(result.stdout)["findings"]
+    finding_ids = {f["id"] for f in findings}
+    assert finding_ids == {"GHSA-3q26-f695-pp76", "GHSA-6xpm-ggf7-wc3p"}
+    for finding in findings:
+        assert "attributed_to" not in finding
+
+
+def test_scan_bom_renders_a_stored_0_4_document_without_agent_metadata(tmp_path):
+    # A pre-agent-metadata flat CycloneDX BOM: no metadata.component at all,
+    # matching what `openaca bom endpoint` emitted before this feature.
+    doc = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "components": [
+            {
+                "type": "library",
+                "bom-ref": "npm:@x/gh@1.0.0",
+                "name": "@x/gh",
+                "version": "1.0.0",
+                "purl": "pkg:npm/%40x/gh@1.0.0",
+                "properties": [{"name": "openaca:scope", "value": "software-dependency"}],
+            }
+        ],
+    }
+    path = tmp_path / "legacy.cdx.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["bom", "--input", str(path), "--format", "json"])
+
+    assert result.exit_code == 0, result.output
+    out = json.loads(result.stdout)
+    assert out["agents"] == [
+        {
+            "kind": None,
+            "agent_id": None,
+            "source": "bom",
+            "coverage": "unknown",
+            "host_surface": "stored BOM",
+        }
+    ]
+
+
+# --- Active-plugin counting (plan 043 Task 9) ------------------------------
+
+
+def _plugin_ref(name, enabled: bool | None = None):
+    from tools.component_ref import ComponentRef
+
+    extra: dict = {"component_type": "plugin"}
+    if enabled is not None:
+        extra["enabled"] = enabled
+    return ComponentRef(name=name, source_manifest=f"/x/{name}", source_locator="$", extra=extra)
+
+
+def test_count_active_plugins_drops_only_explicitly_disabled():
+    """`is not False`, not truthiness: a kind that omits the key must keep
+    counting exactly as it did before ADR-0055 introduced the field."""
+    from tools.scan import _count_active_plugins
+
+    refs = [
+        _plugin_ref("enabled-explicitly", True),
+        _plugin_ref("disabled-explicitly", False),
+        _plugin_ref("no-key-at-all"),
+    ]
+
+    assert _count_active_plugins(refs) == 2
+
+
+def test_count_active_plugins_ignores_non_plugin_refs():
+    from tools.component_ref import ComponentRef
+    from tools.scan import _count_active_plugins
+
+    refs = [
+        _plugin_ref("p", True),
+        ComponentRef(
+            name="s",
+            source_manifest="/x/s",
+            source_locator="$",
+            extra={"component_type": "skill", "enabled": False},
+        ),
+    ]
+
+    assert _count_active_plugins(refs) == 1
+
+
+def test_count_active_plugins_on_empty_input():
+    from tools.scan import _count_active_plugins
+
+    assert _count_active_plugins([]) == 0

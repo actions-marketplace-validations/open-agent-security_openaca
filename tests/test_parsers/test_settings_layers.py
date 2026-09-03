@@ -1,3 +1,4 @@
+import ast
 import json
 from pathlib import Path
 
@@ -93,6 +94,16 @@ def test_load_silently_skips_malformed_json(tmp_path):
     (tmp_path / "settings.json").write_text("{not json")
     layers = load(install_root=tmp_path)
     assert layers.user == {}
+
+
+def test_load_reports_malformed_json_when_requested(tmp_path):
+    (tmp_path / "settings.json").write_text("{not json")
+    warnings: list[str] = []
+
+    load(install_root=tmp_path, warnings=warnings)
+
+    assert len(warnings) == 1
+    assert "settings.json" in warnings[0]
 
 
 def test_load_silently_skips_non_object_user_settings(tmp_path):
@@ -215,3 +226,25 @@ def test_array_dedupe_handles_dict_items():
     )
     merged = layers.merged("repo")
     assert merged["hooks"]["X"] == [{"cmd": "a"}, {"cmd": "b"}, {"cmd": "c"}]
+
+
+def test_no_module_binds_default_managed_dir_by_name():
+    """`default_managed_dir` must stay a single patchable seam.
+
+    `tests/conftest.py` isolates the suite from the host's real managed
+    settings by patching this one attribute. A module that does
+    `from tools.parsers.settings_layers import default_managed_dir` binds its
+    own reference, which the patch cannot reach — the host's policy would leak
+    back into that module's tests without any test failing to say so. Call it
+    as `settings_layers.default_managed_dir()` instead.
+    """
+    tools_root = Path(__file__).parent.parent.parent / "tools"
+    offenders = []
+    for path in sorted(tools_root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(
+                alias.name == "default_managed_dir" for alias in node.names
+            ):
+                offenders.append(str(path.relative_to(tools_root.parent)))
+    assert offenders == []

@@ -44,6 +44,94 @@ def test_install_skips_disabled_plugins(tmp_path):
     assert warnings == []
 
 
+def test_install_records_registered_marketplace_source(tmp_path):
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {"foo@internal": True},
+                "extraKnownMarketplaces": {
+                    "internal": {"source": {"source": "github", "repo": "acme/internal-plugins"}}
+                },
+            }
+        )
+    )
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "foo@internal": [{"scope": "user", "version": "1.0", "installPath": "/x"}]
+                }
+            }
+        )
+    )
+
+    refs, warnings = parse_install(install_root=tmp_path)
+
+    assert warnings == []
+    assert refs[0].extra["marketplace_source"] == "https://github.com/acme/internal-plugins.git"
+
+
+def test_install_warns_for_invalid_registered_marketplace_source(tmp_path):
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {"foo@internal": True},
+                "extraKnownMarketplaces": {"internal": {"source": {"source": "git"}}},
+            }
+        )
+    )
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "foo@internal": [{"scope": "user", "version": "1.0", "installPath": "/x"}]
+                }
+            }
+        )
+    )
+
+    refs, warnings = parse_install(install_root=tmp_path)
+
+    assert len(refs) == 1
+    assert any("invalid marketplace source" in warning for warning in warnings), warnings
+
+
+def test_install_does_not_flatten_a_ref_qualified_marketplace_source(tmp_path):
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {"foo@internal": True},
+                "extraKnownMarketplaces": {
+                    "internal": {
+                        "source": {
+                            "source": "github",
+                            "repo": "acme/internal-plugins",
+                            "ref": "release-1",
+                        }
+                    }
+                },
+            }
+        )
+    )
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "foo@internal": [{"scope": "user", "version": "1.0", "installPath": "/x"}]
+                }
+            }
+        )
+    )
+
+    refs, warnings = parse_install(install_root=tmp_path)
+
+    assert warnings == []
+    assert "marketplace_source" not in refs[0].extra
+
+
 def test_install_warns_when_plugin_enabled_but_missing_from_lockfile(tmp_path):
     (tmp_path / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"missing@nowhere": True}})
@@ -55,6 +143,11 @@ def test_install_warns_when_plugin_enabled_but_missing_from_lockfile(tmp_path):
     refs, warnings = parse_install(install_root=tmp_path)
     assert refs == []
     assert any("missing@nowhere" in w for w in warnings)
+    # An enabled plugin absent from the lockfile is a dropped component, not
+    # just a note — `_walk_active_plugins`'s `record_gap` call must survive the
+    # merge into `parse_install`'s own `warnings` (`WarningLog.absorb`, not a
+    # plain `.extend`) for `_component_gap_count` to see it.
+    assert any("missing@nowhere" in gap for gap in warnings.gaps)
 
 
 def test_install_handles_missing_lockfile_silently(tmp_path):
@@ -73,6 +166,11 @@ def test_install_warns_on_malformed_lockfile(tmp_path):
     refs, warnings = parse_install(install_root=tmp_path)
     assert refs == []
     assert any("malformed" in w for w in warnings)
+    # The whole plugin map is unavailable, which is a coverage gap, not just a
+    # note — `_load_plugins_map`'s `record_gap` call must survive the merge
+    # into `parse_install`'s own `warnings` (a `WarningLog.absorb`, not a plain
+    # `.extend`) for `_component_gap_count` to see it.
+    assert any("malformed" in gap for gap in warnings.gaps)
 
 
 def test_install_multi_entry_prefers_matching_scope(tmp_path):
@@ -353,6 +451,7 @@ def test_install_source_locator_preserves_original_index_after_filtering(tmp_pat
     # Index [1] is the real lockfile slot for the chosen entry, even after
     # the malformed [0] was filtered out of consideration.
     assert refs[0].source_locator == "$.plugins.foo@bar[1]"
+    assert any("invalid install entry" in warning for warning in warnings), warnings
 
 
 def test_install_warns_on_unreadable_lockfile(tmp_path):
@@ -454,7 +553,7 @@ def test_install_bundled_skill_carries_container_metadata(tmp_path):
     assert skill.extra["declared_by"]["name"] == "superpowers"
     assert skill.extra["component_path"][0] == {"type": "plugin", "name": "superpowers"}
     assert skill.extra["component_path"][-1] == {"type": "skill", "name": "bootstrap"}
-    assert skill.extra["runtime_hosts"] == ["claude-code"]
+    assert "runtime_hosts" not in skill.extra
 
 
 def test_install_walks_bundled_hooks(tmp_path):

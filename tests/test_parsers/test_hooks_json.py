@@ -11,6 +11,8 @@ extra, not in component_identity.
 import json
 from pathlib import Path
 
+import pytest
+
 from tools.parsers.hooks_json import (
     parse_plugin_hooks,
     parse_plugin_hooks_inline,
@@ -167,6 +169,104 @@ def test_parse_settings_hooks_handles_non_dict_block():
 
 def test_parse_settings_hooks_empty_block_returns_empty():
     assert parse_settings_hooks(Path("/fake/s.json"), {}, scope="user") == []
+
+
+def test_parse_settings_hooks_descends_into_matcher_group():
+    """Real Claude Code settings carry a matcher group per event-array entry
+    (code.claude.com/docs/en/hooks), not a handler directly. Two handlers
+    nested under one matcher group must yield two distinct refs, not one
+    ref with null type/command from reading the group as if it were a
+    handler."""
+    settings_path = Path("/fake/settings.json")
+    hooks_block = {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {"type": "command", "command": "echo a"},
+                    {"type": "command", "command": "echo b"},
+                ],
+            }
+        ]
+    }
+    refs = parse_settings_hooks(settings_path, hooks_block, scope="project")
+    assert len(refs) == 2
+    assert {r.extra["command"] for r in refs} == {"echo a", "echo b"}
+    assert {r.extra["type"] for r in refs} == {"command"}
+    assert all(r.extra["matcher"] == "Bash" for r in refs)
+    assert all(r.extra["event"] == "PreToolUse" for r in refs)
+    assert {r.source_locator for r in refs} == {
+        "$.hooks.PreToolUse[0].hooks[0]",
+        "$.hooks.PreToolUse[0].hooks[1]",
+    }
+    assert len({r.component_identity for r in refs}) == 2
+
+
+def test_parse_settings_hooks_matcher_group_with_no_matcher():
+    """`matcher` is optional on the group; absent applies to every match."""
+    hooks_block = {"Stop": [{"hooks": [{"type": "command", "command": "echo x"}]}]}
+    refs = parse_settings_hooks(Path("/fake/s.json"), hooks_block, scope="user")
+    assert len(refs) == 1
+    assert refs[0].extra["matcher"] is None
+    assert refs[0].extra["command"] == "echo x"
+
+
+def test_parse_settings_hooks_strict_rejects_malformed_nested_handler():
+    """A non-dict handler nested inside a matcher group's own `hooks` array
+    must raise under strict=True, exactly like a malformed top-level entry —
+    otherwise `_walk_events` silently drops it (`continue` on the inner loop)
+    with no exception for a caller's `_safe_parse`/`record_gap` to see, and
+    the BOM composes with one fewer hook than the file actually declares
+    while coverage still reports complete."""
+    hooks_block = {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {"type": "command", "command": "echo a"},
+                    "not-a-handler",
+                ],
+            }
+        ]
+    }
+    with pytest.raises(ValueError):
+        parse_settings_hooks(Path("/fake/s.json"), hooks_block, scope="project", strict=True)
+
+
+def test_parse_settings_hooks_strict_accepts_well_formed_nested_handlers():
+    hooks_block = {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {"type": "command", "command": "echo a"},
+                    {"type": "command", "command": "echo b"},
+                ],
+            }
+        ]
+    }
+    refs = parse_settings_hooks(Path("/fake/s.json"), hooks_block, scope="project", strict=True)
+    assert len(refs) == 2
+
+
+def test_parse_settings_hooks_strict_rejects_non_list_nested_hooks_value():
+    """A matcher group's `hooks` key present but not a list (e.g. a string)
+    must raise under strict=True. Non-strict `_walk_events` falls back to
+    treating the group itself as a flat handler when `hooks` isn't a list —
+    degenerate input, not a second format — so without this check strict mode
+    would silently accept a group whose `hooks` value is nonsense and emit a
+    placeholder ref with no `type`/`command`, rather than surfacing the
+    malformed file as a gap."""
+    hooks_block = {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": "not-a-list",
+            }
+        ]
+    }
+    with pytest.raises(ValueError):
+        parse_settings_hooks(Path("/fake/s.json"), hooks_block, scope="project", strict=True)
 
 
 def test_parse_plugin_hooks_empty_hooks_block_returns_empty(tmp_path):

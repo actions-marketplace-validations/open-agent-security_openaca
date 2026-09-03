@@ -400,20 +400,85 @@ def test_text_color_escapes_present_when_enabled():
     assert "\x1b[" not in out_plain
 
 
-def test_text_verbose_adds_taxonomies_and_evidence_level():
+def test_text_verbose_adds_evidence_level_and_remaining_taxonomies():
     findings = [_finding("X", "pkg", "1.0.0")]
     advisory = _advisory("X", "npm", "pkg", severity_label="HIGH")
     advisory["database_specific"]["openaca"]["taxonomies"] = {
-        "owasp_agentic_top10": ["asi02", "asi05"]
+        "owasp_agentic_top10": ["asi02", "asi05"],
+        "owasp_mcp_top10": ["mcp03:2025"],
     }
     advisory["database_specific"]["openaca"]["evidence_level"] = "confirmed"
     index = {"X": advisory}
     out_v = render_text(findings, index, _stats(), verbose=True)
     out_p = render_text(findings, index, _stats(), verbose=False)
-    assert "taxonomies: owasp_agentic_top10=asi02,asi05" in out_v
+    assert "taxonomies: owasp_mcp_top10=mcp03:2025" in out_v
     assert "evidence_level: confirmed" in out_v
     assert "confidence:" in out_v
+    # The agentic family is shown by default, so -v must not repeat it.
+    assert "owasp_agentic_top10=" not in out_v
+    # The generic taxonomies line stays verbose-only.
     assert "taxonomies:" not in out_p
+    assert "owasp-asi: ASI02, ASI05  [owasp-agentic-top-10-2026]" in out_p
+
+
+def test_text_default_shows_agentic_taxonomy():
+    findings = [_finding("X", "pkg", "1.0.0")]
+    advisory = _advisory("X", "npm", "pkg", severity_label="HIGH")
+    advisory["database_specific"]["openaca"]["taxonomies"] = {
+        "owasp_agentic_top10": ["asi02", "asi05"],
+        "mitre_atlas": ["AML.T0051"],
+    }
+    index = {"X": advisory}
+    out = render_text(findings, index, _stats(), verbose=False)
+    assert "owasp-asi: ASI02, ASI05  [owasp-agentic-top-10-2026]" in out
+    # Other families stay behind -v.
+    assert "AML.T0051" not in out
+
+
+def test_text_default_omits_agentic_line_without_overlay():
+    findings = [_finding("X", "pkg", "1.0.0")]
+    index = {"X": _advisory("X", "npm", "pkg", severity_label="HIGH")}
+    out = render_text(findings, index, _stats(), verbose=False)
+    assert "owasp-asi:" not in out
+
+
+def test_text_default_omits_agentic_line_when_family_absent():
+    findings = [_finding("X", "pkg", "1.0.0")]
+    advisory = _advisory("X", "npm", "pkg", severity_label="HIGH")
+    advisory["database_specific"]["openaca"]["taxonomies"] = {
+        "mitre_atlas": ["AML.T0051"],
+    }
+    index = {"X": advisory}
+    out = render_text(findings, index, _stats(), verbose=False)
+    assert "owasp-asi:" not in out
+
+
+def test_text_verbose_does_not_repeat_agentic_family():
+    """-v is additive: the generic taxonomies line covers the families the
+    default `owasp-asi:` line did not already show."""
+    findings = [_finding("X", "pkg", "1.0.0")]
+    advisory = _advisory("X", "npm", "pkg", severity_label="HIGH")
+    advisory["database_specific"]["openaca"]["taxonomies"] = {
+        "owasp_agentic_top10": ["asi02"],
+        "mitre_atlas": ["AML.T0051"],
+    }
+    index = {"X": advisory}
+    out = render_text(findings, index, _stats(), verbose=True)
+    assert "owasp-asi: ASI02  [owasp-agentic-top-10-2026]" in out
+    assert "taxonomies: mitre_atlas=AML.T0051" in out
+    assert "owasp_agentic_top10=" not in out
+
+
+def test_text_verbose_omits_taxonomies_line_when_only_agentic_present():
+    findings = [_finding("X", "pkg", "1.0.0")]
+    advisory = _advisory("X", "npm", "pkg", severity_label="HIGH")
+    advisory["database_specific"]["openaca"]["taxonomies"] = {
+        "owasp_agentic_top10": ["asi02"],
+    }
+    index = {"X": advisory}
+    out = render_text(findings, index, _stats(), verbose=True)
+    assert "owasp-asi: ASI02  [owasp-agentic-top-10-2026]" in out
+    assert "taxonomies:" not in out
 
 
 def test_text_verbose_adds_direct_component_identity_details():
@@ -536,6 +601,25 @@ def test_github_posture_appended_after_vuln_findings():
 def test_github_posture_omitted_when_not_passed():
     out = render_github([])
     assert "posture" not in out
+
+
+def test_github_annotation_includes_agent_kind_for_findings_and_posture():
+    """A GitHub annotation has no properties bag, unlike JSON/SARIF — the agent
+    must be visible in the message text itself so two agents' findings on the
+    same component aren't indistinguishable to annotation consumers."""
+    import dataclasses
+
+    finding = dataclasses.replace(_finding("A", "p", "1"), agent_kind="synthetic", agent_id="a")
+    posture = dataclasses.replace(_posture(), agent_kind="synthetic", agent_id="a")
+    out = render_github([finding], posture_findings=[posture])
+    lines = out.splitlines()
+    assert "(agent: synthetic/a)" in lines[0]
+    assert "(agent: synthetic/a)" in lines[1]
+
+
+def test_github_annotation_omits_agent_suffix_when_agent_kind_unset():
+    out = render_github([_finding("A", "p", "1")], posture_findings=[_posture()])
+    assert "(agent:" not in out
 
 
 # ── render_json ──────────────────────────────────────────────────────────────
@@ -1019,6 +1103,24 @@ def test_tree_local_stdio_mcp_leaf_uses_server_identity():
 
     assert "discord (stdio via bun, local)" in out
     assert "${CLAUDE_PLUGIN_ROOT}" not in out
+
+
+def test_tree_local_stdio_mcp_leaf_keeps_alias_after_identity_finalization():
+    refs = [
+        ComponentRef(
+            component_identity=None,
+            extra={
+                "component_type": "mcp_server",
+                "install_source": "bun run ./server.ts",
+                "component_path": [{"type": "mcp_server", "name": "discord"}],
+                "_identity_finalized": True,
+            },
+        ),
+    ]
+
+    out = render_inventory_tree(refs, [], use_unicode=True, graph=_graph_from_refs(refs))
+
+    assert "discord (stdio via bun, local)" in out
 
 
 def test_tree_source_less_stdio_mcp_leaf_shows_command_only():
@@ -1973,7 +2075,7 @@ def test_golden_card_endpoint():
         inventory_tree=tree,
         next_actions=[
             "include project-local config: openaca scan endpoint --project .",
-            "emit Agent BOM: openaca bom endpoint --output openaca-bom.json",
+            "emit Agent BOM: openaca bom endpoint --output-dir boms/",
         ],
     )
     _assert_golden(out, "card-endpoint.txt")
@@ -2133,3 +2235,258 @@ def test_package_leaf_label_without_subdirectory_unchanged():
 
     ref = ComponentRef(ecosystem="npm", name="@x/mcp", version="1.0.0")
     assert _package_leaf_label(ref) == "@x/mcp@1.0.0"
+
+
+def test_render_text_cards_attribute_each_row_to_its_own_agent():
+    """A posture row and an observation row belong to exactly one agent's card:
+    each renders once, under its own Target block, not twice and not under the
+    other agent's heading (ADR-0047)."""
+    from tools.observations.finding import ObservationFinding
+    from tools.posture.finding import PostureFinding, Standards
+    from tools.render import AgentCard, RenderTarget, ScanStats, render_text
+
+    posture = PostureFinding(
+        rule_id="openaca-posture-mutable-install-reference",
+        title="mutable install for agent-a-skill",
+        severity="medium",
+        confidence="high",
+        component={"type": "skill", "name": "agent-a-skill"},
+        active_in=["synthetic"],
+        declared_by=None,
+        component_path=[],
+        standards=Standards(),
+        remediation="pin agent-a-skill",
+        agent_kind="synthetic",
+        agent_id="a",
+    )
+    observation = ObservationFinding(
+        source="skillspector",
+        source_version="1.0.0",
+        observation_id="OBS-1",
+        title="agent-b-skill reads secrets",
+        severity="medium",
+        confidence="high",
+        component={"type": "skill", "name": "agent-b-skill"},
+        subject_coordinate="skill/agent-b-skill",
+        agent_kind="synthetic",
+        agent_id="b",
+    )
+    card_a = AgentCard(
+        target=RenderTarget(host_surface="Synthetic a", rows=[("config", "/a")]),
+        posture_findings=[posture],
+    )
+    card_b = AgentCard(
+        target=RenderTarget(host_surface="Synthetic b", rows=[("config", "/b")]),
+        observations=[observation],
+    )
+
+    out = render_text(
+        [],
+        {},
+        ScanStats(),
+        posture_findings=[posture],
+        observations=[observation],
+        cards=[card_a, card_b],
+    )
+
+    assert out.count("pin agent-a-skill") == 1
+    assert out.count("agent-b-skill reads secrets") == 1
+    # Each row sits under its own agent's Target block.
+    a_block, b_block = out.split("host surface: Synthetic b")
+    assert "pin agent-a-skill" in a_block
+    assert "agent-b-skill reads secrets" not in a_block
+    assert "agent-b-skill reads secrets" in b_block
+
+
+def test_inventory_tree_roots_every_block_under_the_agent():
+    """Without a root the blocks are top-level and anonymous, which says nothing
+    about who owns which once a scan renders a card per agent."""
+    from tools.render import render_inventory_tree
+
+    refs = [
+        ComponentRef(
+            ecosystem="npm",
+            name="@x/gh",
+            version="1.0.0",
+            source_manifest=".mcp.json",
+            source_locator="$.mcpServers.gh",
+            scope="agent-component",
+            extra={"component_type": "mcp_server", "install_source": "npx @x/gh@1.0.0"},
+        )
+    ]
+
+    rooted = render_inventory_tree(refs, [], use_unicode=False, root_label="Claude Code")
+    rootless = render_inventory_tree(refs, [], use_unicode=False)
+
+    assert "Claude Code" in rooted
+    # Every block hangs off the root rather than sitting at column zero.
+    assert "\nClaude Code\n`-- direct components/" in rooted
+    assert "Claude Code" not in rootless
+    assert "\ndirect components/" in rootless
+
+
+def test_endpoint_card_tree_is_rooted_at_the_agent(tmp_path):
+    from click.testing import CliRunner
+
+    from tools.scan import main as scan_main
+
+    root = tmp_path / ".claude"
+    root.mkdir()
+    (root / ".mcp.json").write_text(
+        '{"mcpServers": {"gh": {"command": "npx", "args": ["-y", "@x/gh@1.0.0"]}}}',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        scan_main, ["endpoint", "--kind", "claude-code", "--config-dir", str(root), "--no-color"]
+    )
+
+    assert result.exit_code == 0, result.output
+    inventory = result.output.split("Inventory", 1)[1]
+    assert "\nClaude Code\n" in inventory
+
+
+def test_render_text_cards_separate_agents_and_dedupe_next_actions():
+    """Section headings repeat per card, so a rule marks where one agent ends.
+    Generic next actions are identical across agents and must not be listed
+    twice; per-agent actions that genuinely differ survive."""
+    from tools.render import AgentCard, RenderTarget, ScanStats, render_text
+
+    shared = "emit Agent BOM: openaca bom endpoint --output-dir boms/"
+    card_a = AgentCard(
+        target=RenderTarget(host_surface="Claude Code", rows=[("config", "/a")]),
+        next_actions=[shared, "sync to remote: openaca remote sync endpoint"],
+    )
+    card_b = AgentCard(
+        target=RenderTarget(host_surface="Runtime B", rows=[("config", "/b")]),
+        next_actions=[shared],
+    )
+
+    two = render_text([], {}, ScanStats(), cards=[card_a, card_b])
+    one = render_text([], {}, ScanStats(), cards=[card_a])
+
+    assert two.count(shared) == 1
+    assert two.count("sync to remote: openaca remote sync endpoint") == 1
+    assert "─" * 60 in two
+    # A single card renders exactly as it did before agents became the root.
+    assert "─" * 60 not in one
+
+
+def test_repo_inventory_tree_roots_at_the_agent_when_one_is_named():
+    """Two agents declared over one repository would otherwise both root at the
+    same scan path, saying nothing about who owns which — the same anonymity the
+    endpoint tree had. The scan path is in the card's Target block either way."""
+    from tools.render import render_repo_inventory_tree
+
+    manifest = Path("/repo/.mcp.json")
+    ref = ComponentRef(
+        ecosystem="npm",
+        name="@x/gh",
+        version="1.0.0",
+        source_manifest=str(manifest),
+        source_locator="$.mcpServers.gh",
+        scope="agent-component",
+        extra={"component_type": "mcp_server"},
+    )
+
+    named = render_repo_inventory_tree(
+        Path("/repo"), [(manifest, [ref])], [], use_unicode=False, root_label="Claude Code"
+    )
+    default = render_repo_inventory_tree(Path("/repo"), [(manifest, [ref])], [], use_unicode=False)
+
+    assert named.startswith("Claude Code")
+    # No label to name (a stored 0.4 document, or a direct call) keeps the path.
+    assert default.startswith("repo /repo")
+
+
+# --- Component-tree plugin header (plan 043 Task 9 Step 3) -----------------
+
+
+def _tree_plugin_ref(name, enabled: bool | None = None):
+    from tools.component_ref import ComponentRef
+
+    extra: dict = {
+        "component_type": "plugin",
+        "component_path": [{"type": "plugin", "name": name}],
+    }
+    if enabled is not None:
+        extra["enabled"] = enabled
+    return ComponentRef(
+        name=name,
+        component_identity=f"plugin/mkt/{name}",
+        source_manifest=f"/x/{name}",
+        source_locator="$",
+        extra=extra,
+    )
+
+
+def test_inventory_tree_header_is_unchanged_when_nothing_is_disabled():
+    """Regression gate for every existing Claude Code and Cursor caller."""
+    from tools.render import render_inventory_tree
+
+    out = render_inventory_tree([_tree_plugin_ref("a", True), _tree_plugin_ref("b")], [])
+
+    assert "2 active plugins" in out
+    assert "disabled" not in out.splitlines()[0]
+
+
+def test_inventory_tree_header_reports_disabled_plugins_separately():
+    from tools.render import render_inventory_tree
+
+    out = render_inventory_tree([_tree_plugin_ref("a", True), _tree_plugin_ref("b", False)], [])
+
+    assert "2 plugins (1 disabled)" in out
+    # A disabled plugin is still installed, so it stays visible in the tree —
+    # it is only no longer summarised as active.
+    assert "a" in out and "b" in out
+
+
+def test_inventory_tree_plugin_node_marks_its_own_disabled_state():
+    """The aggregate header alone can't tell a reader WHICH plugin is
+    disabled when more than one is listed; each plugin's own node must say so."""
+    from tools.render import render_inventory_tree
+
+    out = render_inventory_tree([_tree_plugin_ref("a", True), _tree_plugin_ref("b", False)], [])
+    lines = out.splitlines()
+
+    a_line = next(line for line in lines if "plugin/mkt/a" in line)
+    b_line = next(line for line in lines if "plugin/mkt/b" in line)
+    assert "[disabled]" not in a_line
+    assert "[disabled]" in b_line
+
+
+def test_tree_mcp_leaf_marks_disabled_state():
+    """A Codex MCP server carrying `enabled: False` (ADR-0055) must be
+    distinguishable from an active one in the leaf label — same treatment
+    `_build_plugin_node` gives a disabled plugin's own header, since MCP
+    leaves render enabled and disabled entries identically otherwise."""
+    from tools.render import render_inventory_tree
+
+    refs = [
+        ComponentRef(
+            component_identity="mcp-remote/api.example.com/active",
+            extra={
+                "component_type": "mcp_server",
+                "url": "https://api.example.com/active",
+                "transport": "http",
+                "enabled": True,
+            },
+        ),
+        ComponentRef(
+            component_identity="mcp-remote/api.example.com/off",
+            extra={
+                "component_type": "mcp_server",
+                "url": "https://api.example.com/off",
+                "transport": "http",
+                "enabled": False,
+            },
+        ),
+    ]
+
+    out = render_inventory_tree(refs, [], use_unicode=True, graph=_graph_from_refs(refs))
+    lines = out.splitlines()
+
+    active_line = next(line for line in lines if "api.example.com/active" in line)
+    off_line = next(line for line in lines if "api.example.com/off" in line)
+    assert "[disabled]" not in active_line
+    assert "[disabled]" in off_line

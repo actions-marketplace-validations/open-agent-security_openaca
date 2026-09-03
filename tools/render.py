@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -31,7 +32,13 @@ from urllib.parse import urlparse, urlunparse
 from packaging.version import InvalidVersion, Version
 
 from tools.component_ref import ComponentRef, canonical_ecosystem, is_package_source_ref
-from tools.finding_output import finding_to_output, observation_to_output, posture_to_output
+from tools.finding_output import (
+    finding_to_output,
+    graph_for,
+    observation_to_output,
+    overlay_taxonomies,
+    posture_to_output,
+)
 from tools.graph import Graph, Node, ref_occurrence_key
 from tools.matcher import Finding
 from tools.observations.finding import ObservationFinding
@@ -68,6 +75,48 @@ class RenderTarget:
     rows: list[tuple[str, str]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class AgentSummary:
+    """One discovered agent, as machine output reports it (ADR-0047).
+
+    `kind` is `None` only for a stored `0.4` document read back by `scan bom`,
+    which carries no agent metadata at all.
+    """
+
+    kind: str | None
+    agent_id: str | None
+    source: str
+    coverage: str
+    host_surface: str
+
+    def to_json(self) -> dict[str, str | None]:
+        return {
+            "kind": self.kind,
+            "agent_id": self.agent_id,
+            "source": self.source,
+            "coverage": self.coverage,
+            "host_surface": self.host_surface,
+        }
+
+
+@dataclass
+class AgentCard:
+    """One agent's slice of a scan, as the text renderer prints it (ADR-0047).
+
+    `posture_findings` and `observations` are this agent's own rows, not the
+    scan-wide lists: a component flagged in two agents must render two
+    attributed rows rather than one duplicated pair.
+    """
+
+    target: RenderTarget
+    findings: list[Finding] = field(default_factory=list)
+    posture_findings: list[PostureFinding] | None = None
+    observations: list[ObservationFinding] = field(default_factory=list)
+    inventory_tree: str | None = None
+    next_actions: list[str] = field(default_factory=list)
+    graph: Graph | None = None
+
+
 _SEVERITY_RANK = {
     "CRITICAL": 5,
     "HIGH": 4,
@@ -86,6 +135,14 @@ _SEVERITY_COLOR = {
     "UNKNOWN": "\x1b[2m",
 }
 _RESET = "\x1b[0m"
+
+# Between per-agent cards only (ADR-0047). A single-card scan renders exactly as
+# it did before agents became the document root.
+_CARD_SEPARATOR = "\n\n" + "─" * 60 + "\n\n"
+
+# Edition marker on the default agentic line, mirroring the `[osv.dev]` source
+# marker on the finding line above it. Tracks docs/frameworks/.
+_ASI_FRAMEWORK = "owasp-agentic-top-10-2026"
 
 
 # ── Helpers shared across formats ────────────────────────────────────────────
@@ -267,6 +324,7 @@ def render_text(
     inventory_tree: str | None = None,
     next_actions: list[str] | None = None,
     graph: Graph | None = None,
+    cards: list[AgentCard] | None = None,
 ) -> str:
     """Human-readable scan output.
 
@@ -277,6 +335,17 @@ def render_text(
     always supply all three, so real first-run output is the full inventory-first
     card: Target -> Inventory -> Findings -> Posture -> Summary -> Next.
     """
+    if cards is not None:
+        return _render_text_cards(
+            findings,
+            advisory_index,
+            stats,
+            use_color=use_color,
+            verbose=verbose,
+            posture_findings=posture_findings,
+            observations=observations,
+            cards=cards,
+        )
     card_mode = target is not None or inventory_tree is not None or next_actions is not None
     if not card_mode:
         return _render_text_legacy(
@@ -431,18 +500,24 @@ def _render_finding_groups(
             out.append(
                 f"  {label_disp}  {f.advisory_id}  fixed in {fixed_in}  {summary}  [{source}]"
             )
+            taxonomies = overlay_taxonomies(adv)
+            agentic = taxonomies.get("owasp_agentic_top10")
+            if agentic:
+                # Codes are lowercase in the corpus; OWASP writes them uppercase.
+                codes = ", ".join(code.upper() for code in agentic)
+                out.append(f"        owasp-asi: {codes}  [{_ASI_FRAMEWORK}]")
             if verbose:
                 ds_openaca = (adv.get("database_specific") or {}).get("openaca") or {}
                 if not isinstance(ds_openaca, dict):
                     ds_openaca = {}
-                taxonomies = ds_openaca.get("taxonomies") or {}
-                if isinstance(taxonomies, dict):
-                    taxonomy_parts = []
-                    for family, values in sorted(taxonomies.items()):
-                        if isinstance(values, list) and values:
-                            taxonomy_parts.append(f"{family}={','.join(str(v) for v in values)}")
-                    if taxonomy_parts:
-                        out.append(f"        taxonomies: {'; '.join(taxonomy_parts)}")
+                # The agentic family already printed above; -v adds the rest.
+                taxonomy_parts = [
+                    f"{family}={','.join(values)}"
+                    for family, values in sorted(taxonomies.items())
+                    if family != "owasp_agentic_top10"
+                ]
+                if taxonomy_parts:
+                    out.append(f"        taxonomies: {'; '.join(taxonomy_parts)}")
                 evidence_level = ds_openaca.get("evidence_level")
                 if isinstance(evidence_level, str):
                     out.append(f"        evidence_level: {evidence_level}")
@@ -465,16 +540,19 @@ def _render_text_card(
     inventory_tree: str | None,
     next_actions: list[str] | None,
     graph: Graph | None = None,
+    include_summary: bool = True,
 ) -> str:
     """Inventory-first first-run card: Target -> Inventory -> Findings ->
     Posture -> Summary -> Next. `posture_findings is None` means posture was not
-    requested (`posture: skipped`); `[]` means it ran and found nothing."""
-    posture_skipped = posture_findings is None
-    observations_ran = observations is not None
+    requested (`posture: skipped`); `[]` means it ran and found nothing.
+
+    `include_summary=False` omits the scan-wide Summary and Next tail, so a
+    per-agent loop can render one card per agent and print that tail once
+    (ADR-0047)."""
+    posture_findings_arg = posture_findings
+    observations_arg = observations
     posture_findings = posture_findings or []
     observations = observations or []
-    unit_phrase = _pluralize(stats.unit_count, stats.unit_label)
-    component_phrase = _pluralize(stats.component_count, "component")
 
     sections: list[str] = []
 
@@ -515,23 +593,112 @@ def _render_text_card(
     if observations:
         sections.append(_render_observation_section(observations, use_color))
 
+    if include_summary:
+        sections.append(
+            _render_summary_section(
+                findings,
+                stats,
+                posture_findings=posture_findings_arg,
+                observations=observations_arg,
+            )
+        )
+        if next_actions:
+            sections.append("Next\n" + "\n".join(f"  {a}" for a in next_actions))
+
+    return "\n\n".join(sections)
+
+
+def _render_summary_section(
+    findings: list[Finding],
+    stats: ScanStats,
+    *,
+    posture_findings: list[PostureFinding] | None,
+    observations: list[ObservationFinding] | None,
+) -> str:
+    """The scan-wide Summary block. Scan-wide even with many cards: `stats` and
+    the evidence counts describe the scan, not one agent (ADR-0047)."""
+    posture_skipped = posture_findings is None
+    observations_ran = observations is not None
     sources_str = " + ".join(sorted(stats.sources)) if stats.sources else "(none)"
     parse_note = f" ({stats.parse_failed} failed to parse)" if stats.parse_failed else ""
-    posture_count = "skipped" if posture_skipped else str(len(posture_findings))
+    posture_count = "skipped" if posture_skipped else str(len(posture_findings or []))
     evidence_counts = f"advisories: {len(findings)} · posture: {posture_count}"
     if observations_ran:
-        evidence_counts += f" · observations: {len(observations)}"
-    sections.append(
+        evidence_counts += f" · observations: {len(observations or [])}"
+    return (
         "Summary\n"
-        f"  Scanned {unit_phrase}, {component_phrase}{parse_note} · "
+        f"  Scanned {_pluralize(stats.unit_count, stats.unit_label)}, "
+        f"{_pluralize(stats.component_count, 'component')}{parse_note} · "
         f"{evidence_counts}\n"
         f"  sources: {sources_str}"
     )
 
-    if next_actions:
-        sections.append("Next\n" + "\n".join(f"  {a}" for a in next_actions))
 
-    return "\n\n".join(sections)
+def _render_text_cards(
+    findings: list[Finding],
+    advisory_index: dict[str, dict],
+    stats: ScanStats,
+    *,
+    use_color: bool,
+    verbose: bool,
+    posture_findings: list[PostureFinding] | None,
+    observations: list[ObservationFinding] | None,
+    cards: list[AgentCard],
+) -> str:
+    """One card per agent, then one scan-wide Summary and Next tail.
+
+    Each card renders its *own* findings, posture rows, observations, and graph,
+    so a component flagged in two agents produces two attributed rows under two
+    headings rather than one duplicated pair. With a single card the output is
+    byte-identical to the single-target path.
+    """
+    rendered = [
+        _render_text_card(
+            card.findings,
+            advisory_index,
+            stats,
+            use_color=use_color,
+            verbose=verbose,
+            posture_findings=card.posture_findings,
+            observations=card.observations,
+            target=card.target,
+            inventory_tree=card.inventory_tree,
+            next_actions=None,
+            graph=card.graph,
+            include_summary=False,
+        )
+        for card in cards
+    ]
+    # With more than one card the section headings repeat, so a rule between
+    # cards marks where one agent ends and the next begins. The agent's own name
+    # is not repeated here — the Target block leads each card with it and the
+    # inventory tree is rooted at it.
+    blocks = [_CARD_SEPARATOR.join(rendered)] if len(rendered) > 1 else list(rendered)
+    blocks.append(
+        _render_summary_section(
+            findings, stats, posture_findings=posture_findings, observations=observations
+        )
+    )
+    next_actions = _dedupe_preserving_order(
+        action for card in cards for action in card.next_actions
+    )
+    if next_actions:
+        blocks.append("Next\n" + "\n".join(f"  {a}" for a in next_actions))
+    return "\n\n".join(blocks)
+
+
+def _dedupe_preserving_order(actions: Iterable[str]) -> list[str]:
+    """Two agents of one kind emit the same generic next actions verbatim, and a
+    footer that lists them twice reads as a bug. Actions that genuinely differ
+    per agent (a `bom repo --target <root>` naming its own root) survive."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for action in actions:
+        if action in seen:
+            continue
+        seen.add(action)
+        out.append(action)
+    return out
 
 
 # ── Posture findings section (configuration hygiene) ─────────────────────────
@@ -711,12 +878,24 @@ def _esc_data(value: str) -> str:
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def _agent_suffix(agent_kind: str | None, agent_id: str | None) -> str:
+    """A GitHub annotation has no properties bag (unlike JSON/SARIF, which carry
+    `agent.kind`/`agent.agent_id` as structured fields) — the only place to
+    disambiguate two agents' findings on the same component is the message
+    text itself."""
+    if not agent_kind:
+        return ""
+    label = agent_kind if not agent_id else f"{agent_kind}/{agent_id}"
+    return f" (agent: {label})"
+
+
 def render_github(
     findings: list[Finding],
     posture_findings: list[PostureFinding] | None = None,
     observations: list[ObservationFinding] | None = None,
     *,
     graph: Graph | None = None,
+    graphs: Mapping[tuple[str | None, str | None], Graph] | None = None,
 ) -> str:
     """Emit one workflow-annotation line per finding. Matcher `confidence`
     maps to `::error` (high) or `::warning` (low/unknown). Posture findings
@@ -729,9 +908,13 @@ def render_github(
         file_param = _esc_param(str(f.component.source_manifest))
         title_param = _esc_param(f.advisory_id)
         message = f.reason or f.advisory_id
-        attributed_to = graph.attribution_for_ref(f.component) if graph is not None else None
+        finding_graph = graph_for(f, graph, graphs)
+        attributed_to = (
+            finding_graph.attribution_for_ref(f.component) if finding_graph is not None else None
+        )
         if attributed_to:
             message = f"{message} (via {attributed_to})"
+        message = f"{message}{_agent_suffix(f.agent_kind, f.agent_id)}"
         lines.append(f"::{kind} file={file_param},title={title_param}::{_esc_data(message)}")
     if posture_findings:
         posture_level = {"high": "error", "medium": "warning", "low": "notice"}
@@ -739,9 +922,8 @@ def render_github(
             kind = posture_level.get(p.severity, "warning")
             file_param = _esc_param(p.location or "")
             title_param = _esc_param(p.rule_id)
-            lines.append(
-                f"::{kind} file={file_param},title={title_param}::{_esc_data(p.remediation)}"
-            )
+            message = f"{p.remediation}{_agent_suffix(p.agent_kind, p.agent_id)}"
+            lines.append(f"::{kind} file={file_param},title={title_param}::{_esc_data(message)}")
     if observations:
         observation_level = {
             "critical": "error",
@@ -755,6 +937,7 @@ def render_github(
             file_param = _esc_param(observation.location or "")
             title_param = _esc_param(observation.observation_id)
             message = f"{observation.source} observed: {observation.title}"
+            message = f"{message}{_agent_suffix(observation.agent_kind, observation.agent_id)}"
             lines.append(f"::{kind} file={file_param},title={title_param}::{_esc_data(message)}")
     return "\n".join(lines)
 
@@ -770,6 +953,9 @@ def render_json(
     posture_findings: list[PostureFinding] | None = None,
     observations: list[ObservationFinding] | None = None,
     graph: Graph | None = None,
+    graphs: Mapping[tuple[str | None, str | None], Graph] | None = None,
+    target: RenderTarget | None = None,
+    agents: list[AgentSummary] | None = None,
 ) -> str:
     """Structured per-finding records + scan-level stats. The schema is
     documented in README; consumers should treat unknown keys as forward-
@@ -777,7 +963,7 @@ def render_json(
     out_findings = []
     for f in findings:
         adv = advisory_index.get(f.advisory_id) or {}
-        entry = finding_to_output(f, adv, graph=graph)
+        entry = finding_to_output(f, adv, graph=graph_for(f, graph, graphs))
         entry["severity"] = derive_severity_label(adv)
         entry["score"] = derive_severity_score(adv)
         entry["fixed_in"] = _fixed_in_for_finding(f, adv)
@@ -799,6 +985,15 @@ def render_json(
             "sources": sorted(stats.sources),
         },
     }
+    if target is not None:
+        document["target"] = {
+            "host_surface": target.host_surface,
+            "rows": [{"label": label, "value": value} for label, value in target.rows],
+        }
+    if agents is not None:
+        # One entry per discovered agent, so an agent with zero components still
+        # appears in machine output (ADR-0047).
+        document["agents"] = [a.to_json() for a in agents]
     return json.dumps(document, indent=2, sort_keys=False)
 
 
@@ -830,9 +1025,13 @@ def _component_type_for_tree(ref: ComponentRef) -> str:
 
 
 def _is_plugin_ref(ref: ComponentRef) -> bool:
-    return _component_type_for_tree(ref) == "plugin" and bool(
-        ref.component_identity and ref.component_identity.startswith("plugin/")
-    )
+    return _component_type_for_tree(ref) == "plugin"
+
+
+def _plugin_display_identity(ref: ComponentRef) -> str:
+    if ref.component_identity:
+        return ref.component_identity
+    return f"plugin/{ref.name}" if ref.name else "plugin/<unidentified>"
 
 
 @dataclass
@@ -942,6 +1141,19 @@ def _source_provenance_note(ref: ComponentRef) -> str:
 
 
 def _leaf_label(ref: ComponentRef, parent_plugin: Optional[str] = None) -> str:
+    """Short identifier rendered on a tree leaf, with a disabled marker for
+    an MCP server carrying `enabled: False` (ADR-0055's readable enable
+    state) — the same treatment `_build_plugin_node` gives a disabled
+    plugin's own header, applied at the label level since MCP leaves have no
+    separate header line.
+    """
+    label = _leaf_label_text(ref, parent_plugin)
+    if _component_type_for_tree(ref) == "mcp_server" and ref.extra.get("enabled") is False:
+        return f"{label} [disabled]"
+    return label
+
+
+def _leaf_label_text(ref: ComponentRef, parent_plugin: Optional[str] = None) -> str:
     """Short identifier rendered on a tree leaf.
 
     Strips the component kind prefix (`skill/`, `claude-command/`, etc.) —
@@ -981,7 +1193,7 @@ def _leaf_label(ref: ComponentRef, parent_plugin: Optional[str] = None) -> str:
             ident = ident[len(parent_plugin) + 1 :]
         return ident
     if ref.name:
-        return ref.name
+        return f"{ref.name}@{ref.version}" if ref.version else ref.name
     return "<unidentified>"
 
 
@@ -1051,9 +1263,7 @@ _SAFE_PACKAGE_NAME_RE = re.compile(r"^(?:@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-
 
 def _stdio_local_label(identity: str | None, extra: dict, command: str | None) -> Optional[str]:
     prefix = "mcp-stdio/local:"
-    if not identity or not identity.startswith(prefix):
-        return None
-    label = identity[len(prefix) :]
+    label = identity[len(prefix) :] if identity and identity.startswith(prefix) else None
     path = extra.get("component_path")
     if isinstance(path, list) and path:
         last = path[-1]
@@ -1061,7 +1271,7 @@ def _stdio_local_label(identity: str | None, extra: dict, command: str | None) -
             name = last.get("name")
             if isinstance(name, str) and name:
                 label = name
-    if not _SAFE_PACKAGE_NAME_RE.match(label):
+    if not label or not _SAFE_PACKAGE_NAME_RE.match(label):
         return None
     return f"{label} (stdio via {command or 'local command'}, local)"
 
@@ -1333,7 +1543,7 @@ def _build_plugin_node(
     marker = _finding_marker(direct_ids, use_color)
     # Display identity includes version from ref.version (component_identity is
     # canonical and version-less; version is the observation-layer value).
-    plugin_identity = plugin_ref.component_identity or ""
+    plugin_identity = _plugin_display_identity(plugin_ref)
     display_id = (
         f"{plugin_identity}@{plugin_ref.version}" if plugin_ref.version else plugin_identity
     )
@@ -1367,7 +1577,12 @@ def _build_plugin_node(
             categories, tier2, findings_by_ref, exclude=set(direct_ids)
         )
     containment = _containment_marker(bundled_ids, use_color)
-    header = f"{display_id}{context_note} [scope={scope}]{marker}{containment}"
+    # A kind with readable enable state (ADR-0055) can install a plugin that is
+    # on disk but turned off; the aggregate header above already counts it as
+    # disabled, so the node itself must say which one rather than rendering
+    # identically to an active plugin.
+    disabled_note = " [disabled]" if plugin_ref.extra.get("enabled") is False else ""
+    header = f"{display_id}{context_note} [scope={scope}]{disabled_note}{marker}{containment}"
     root = _TreeNode(label=header)
 
     _append_category_nodes(
@@ -1484,6 +1699,7 @@ def render_inventory_tree(
     use_color: bool = False,
     use_unicode: bool = True,
     graph: Graph | None = None,
+    root_label: str | None = None,
 ) -> str:
     """Render the active-plugin and direct-component inventory as a tree.
 
@@ -1501,6 +1717,13 @@ def render_inventory_tree(
 
     `use_unicode=False` swaps box-drawing characters for ASCII (`|--`, `\\`--`),
     useful on terminals or CI logs that mangle UTF-8.
+
+    `root_label` joins every block under one root node — the agent that loads
+    this composition. Without it the blocks are top-level and anonymous, which
+    reads fine for a single agent and not at all once a scan renders a card per
+    agent: `direct components/` twice over says nothing about who owns which.
+    `None` keeps the rootless shape for callers that have no agent to name (a
+    stored BOM with no agent metadata).
     """
     chars = _TREE_UNICODE if use_unicode else _TREE_ASCII
     findings_by_ref = _findings_by_ref(findings)
@@ -1508,7 +1731,7 @@ def render_inventory_tree(
 
     plugins = sorted(
         (r for r in refs if _is_plugin_ref(r)),
-        key=lambda r: (r.component_identity or "").lower(),
+        key=lambda r: _plugin_display_identity(r).lower(),
     )
     if view is not None:
         # Graph-based: direct components are the target root's category-kind
@@ -1518,23 +1741,44 @@ def render_inventory_tree(
         direct_refs = refs
     direct_node = _build_direct_node(direct_refs, findings_by_ref, use_color, view=view)
     n_plugins = len(plugins)
+    # A separate computation from the scan-stats/BOM counts, because this feeds
+    # tree formatting rather than accounting — which is exactly why it needs its
+    # own fix. A kind that inventories disabled plugins (ADR-0055) would
+    # otherwise have them summarised as active here; `_build_plugin_node` marks
+    # each disabled node individually so the two stay consistent.
+    n_active = sum(1 for r in plugins if (r.extra or {}).get("enabled") is not False)
     n_direct = sum(len(v) for v in _direct_categories(direct_refs).values())
     # Total components = everything minus the plugin self-identity refs.
     n_total = sum(1 for r in refs if not _is_plugin_ref(r))
 
+    # Byte-identical to the previous wording whenever nothing is disabled,
+    # which is every Claude Code and Cursor endpoint and any Codex one with no
+    # disabled plugin. The alternate form appears only when a kind actually
+    # inventories a disabled plugin.
+    if n_active == n_plugins:
+        plugin_segment = f"{_pluralize(n_plugins, 'active plugin')}, "
+    else:
+        plugin_segment = f"{_pluralize(n_plugins, 'plugin')} ({n_plugins - n_active} disabled), "
+
     out: list[str] = []
     out.append(
-        f"{_pluralize(n_plugins, 'active plugin')}, "
+        f"{plugin_segment}"
         f"{_pluralize(n_direct, 'direct component')}, "
         f"{_pluralize(n_total, 'total component')}"
     )
     out.append("")
-    for plugin_ref in plugins:
-        node = _build_plugin_node(plugin_ref, refs, findings_by_ref, use_color, view=view)
-        out.extend(_format_tree_lines(node, chars))
-        out.append("")
+    blocks = [
+        _build_plugin_node(plugin_ref, refs, findings_by_ref, use_color, view=view)
+        for plugin_ref in plugins
+    ]
     if direct_node is not None:
-        out.extend(_format_tree_lines(direct_node, chars))
+        blocks.append(direct_node)
+    if root_label is not None:
+        root = _TreeNode(label=root_label, children=blocks)
+        out.extend(_format_tree_lines(root, chars))
+        return "\n".join(out).rstrip()
+    for block in blocks:
+        out.extend(_format_tree_lines(block, chars))
         out.append("")
     return "\n".join(out).rstrip()
 
@@ -1547,6 +1791,7 @@ def render_repo_inventory_tree(
     use_color: bool = False,
     use_unicode: bool = True,
     graph: Graph | None = None,
+    root_label: str | None = None,
 ) -> str:
     """Render repo-mode inventory as a composition tree.
 
@@ -1555,6 +1800,13 @@ def render_repo_inventory_tree(
     plugin root; agent-dependency refs declared by manifests in `<dir>` render
     below that plugin, while direct agent components render under a final
     `direct components/` block.
+
+    `root_label` names the agent that loads this composition, matching the
+    endpoint tree. Two agents declared over one repository would otherwise both
+    root at the same scan path and say nothing about who owns which — the scan
+    path is in the card's Target block either way. `None` keeps the
+    `repo <path>` label for callers with no agent to name (a stored `0.4`
+    document, or a direct call).
     """
     chars = _TREE_UNICODE if use_unicode else _TREE_ASCII
     findings_by_ref = _findings_by_ref(findings)
@@ -1562,10 +1814,10 @@ def render_repo_inventory_tree(
     view = _GraphView.build(graph, all_refs) if graph is not None else None
     plugin_refs = sorted(
         (r for r in all_refs if _is_plugin_ref(r)),
-        key=lambda r: (r.component_identity or "").lower(),
+        key=lambda r: _plugin_display_identity(r).lower(),
     )
 
-    root_node = _TreeNode(label=f"repo {root}")
+    root_node = _TreeNode(label=root_label or f"repo {root}")
     assigned_keys: set[tuple] = set()
     for plugin_ref in plugin_refs:
         node, assigned = _build_repo_plugin_node(
@@ -1648,7 +1900,7 @@ def _build_repo_plugin_node(
     view: Optional["_GraphView"] = None,
 ) -> tuple[_TreeNode, set[tuple]]:
     direct_ids = findings_by_ref.get(_ref_key(plugin_ref), [])
-    plugin_identity = plugin_ref.component_identity or ""
+    plugin_identity = _plugin_display_identity(plugin_ref)
     display_id = (
         f"{plugin_identity}@{plugin_ref.version}" if plugin_ref.version else plugin_identity
     )

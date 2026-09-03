@@ -472,6 +472,70 @@ def test_contract_accepts_payload_after_json_path_redaction() -> None:
     enforce_remote_upload_contract(payload)  # must not raise
 
 
+# --- observation subject_coordinate redaction --------------------------------
+
+
+def test_redact_observation_subject_coordinate_absolute_path() -> None:
+    """subject_coordinate falls back to a raw filesystem path for local skills
+    with no artifact coordinate (SkillSpector); it must be relativized like
+    evidence/declared_by, or the endpoint's absolute path leaks to remote sync.
+    """
+    cfg = Path("/home/u/.claude")
+    payload = {
+        "bom": {"components": []},
+        "observations": [
+            {
+                "subject_coordinate": "/home/u/.claude/skills/deploy-helper/SKILL.md",
+                "evidence": {},
+                "declared_by": {},
+            }
+        ],
+    }
+    _redact_payload_for_remote(payload, config_dir=cfg, project=None)
+    assert payload["observations"][0]["subject_coordinate"] == "skills/deploy-helper/SKILL.md"
+
+
+def test_redact_observation_subject_coordinate_leaves_stable_coordinate_alone() -> None:
+    """A stable, non-path subject_coordinate (e.g. a purl or identity string)
+    passes through unchanged."""
+    cfg = Path("/home/u/.claude")
+    payload = {
+        "bom": {"components": []},
+        "observations": [
+            {
+                "subject_coordinate": "skill/deploy-helper",
+                "evidence": {},
+                "declared_by": {},
+            }
+        ],
+    }
+    _redact_payload_for_remote(payload, config_dir=cfg, project=None)
+    assert payload["observations"][0]["subject_coordinate"] == "skill/deploy-helper"
+
+
+def test_contract_accepts_payload_after_subject_coordinate_redaction() -> None:
+    """After redacting subject_coordinate, the upload contract must be satisfied."""
+    cfg = Path("/home/u/.claude")
+    payload = {
+        "asset_id": "ast_T",
+        "source": "endpoint",
+        "openaca_version": "0.1.0b5",
+        "target_locator": "endpoint:user-scope",
+        "content_hash": "sha256:abc",
+        "bom": {"bomFormat": "CycloneDX", "specVersion": "1.7", "components": []},
+        "posture_findings": [],
+        "observations": [
+            {
+                "subject_coordinate": "/home/u/.claude/skills/deploy-helper/SKILL.md",
+                "evidence": {},
+                "declared_by": {},
+            }
+        ],
+    }
+    _redact_payload_for_remote(payload, config_dir=cfg, project=None)
+    enforce_remote_upload_contract(payload)  # must not raise
+
+
 # --- bom-ref redaction -------------------------------------------------------
 
 
@@ -595,8 +659,8 @@ def test_redact_payload_for_remote_redacts_bom_refs() -> None:
                 {"ref": out_of_root, "dependsOn": []},
             ],
         },
-        "posture_findings": [],
-        "observations": [],
+        "posture_findings": [{"component_bom_ref": out_of_root, "evidence": {}}],
+        "observations": [{"component_bom_ref": out_of_root, "evidence": {}, "declared_by": {}}],
     }
     expected_ref = _redact_bom_ref_path(out_of_root, config_dir=cfg, project=None)
     _redact_payload_for_remote(payload, config_dir=cfg, project=None)
@@ -616,13 +680,15 @@ def test_redact_payload_for_remote_redacts_bom_refs() -> None:
     assert expected_ref in deps
     assert "openaca:target" in deps
     assert deps["openaca:target"] == [expected_ref]
+    assert payload["posture_findings"][0]["component_bom_ref"] == expected_ref
+    assert payload["observations"][0]["component_bom_ref"] == expected_ref
 
 
 def test_redact_payload_source_manifest_property_matches_bom_ref_disambiguation() -> None:
     """Two out-of-root plugins with the same-basename source manifest must keep
     DISTINCT redacted `openaca:source_manifest` values (not both collapse to
     `package.json`), consistent with the bom-ref disambiguation — otherwise
-    graph consumers' `ref_occurrence_key` (source_manifest + locator + identity)
+    graph consumers' `ref_occurrence_key` (manifest, locator, and source/display facts)
     collides and findings misattribute."""
     cfg = Path("/home/u/.claude")
 
@@ -655,3 +721,85 @@ def test_redact_payload_source_manifest_property_matches_bom_ref_disambiguation(
     # source_manifest property's redaction matches the bom-ref's path portion
     assert comps[0]["bom-ref"].split("#", 1)[0] == sm_a
     assert comps[1]["bom-ref"].split("#", 1)[0] == sm_b
+
+
+# --- bom.metadata (ADR-0051) -------------------------------------------------
+
+
+def test_redacts_absolute_path_in_bom_metadata_properties(tmp_path):
+    payload = {
+        "bom": {
+            "metadata": {
+                "properties": [
+                    {"name": "openaca:target", "value": str(tmp_path / "skills" / "a.md")}
+                ]
+            }
+        }
+    }
+
+    _redact_payload_for_remote(payload, config_dir=tmp_path, project=None)
+
+    assert payload["bom"]["metadata"]["properties"][0]["value"] == "skills/a.md"
+
+
+def test_redacts_absolute_path_in_metadata_component_properties(tmp_path):
+    """The agent properties land here, and `openaca:agent_id` is not
+    constrained by the scanner's schema (ADR-0051)."""
+    payload = {
+        "bom": {
+            "metadata": {
+                "component": {
+                    "bom-ref": "root/example",
+                    "properties": [
+                        {"name": "openaca:agent_id", "value": str(tmp_path / "agents" / "a")}
+                    ],
+                }
+            }
+        }
+    }
+
+    _redact_payload_for_remote(payload, config_dir=tmp_path, project=None)
+
+    assert payload["bom"]["metadata"]["component"]["properties"][0]["value"] == "agents/a"
+
+
+def test_leaves_non_openaca_metadata_properties_untouched(tmp_path):
+    """Scope is what the collector synthesized, not pass-through CycloneDX."""
+    payload = {
+        "bom": {"metadata": {"properties": [{"name": "vendor:path", "value": "/opt/thing"}]}}
+    }
+
+    _redact_payload_for_remote(payload, config_dir=tmp_path, project=None)
+
+    assert payload["bom"]["metadata"]["properties"][0]["value"] == "/opt/thing"
+
+
+def test_redacts_absolute_path_in_metadata_component_name(tmp_path):
+    """The agent display label carries no `openaca:` prefix, so the prefix
+    filter cannot reach it. It comes from unconstrained
+    `AgentInstance.display_name` (ADR-0051)."""
+    payload = {
+        "bom": {
+            "metadata": {
+                "component": {
+                    "bom-ref": "root/example",
+                    "name": str(tmp_path / "agents" / "payments"),
+                }
+            }
+        }
+    }
+
+    _redact_payload_for_remote(payload, config_dir=tmp_path, project=None)
+
+    assert payload["bom"]["metadata"]["component"]["name"] == "agents/payments"
+
+
+def test_leaves_a_slash_bearing_display_label_untouched(tmp_path):
+    """Redacting a label must not mangle a legitimate name. The embedded-path
+    rule requires the `/` to follow a non-word character, so `my-org/agent`
+    is not a path."""
+    payload = {"bom": {"metadata": {"component": {"name": "my-org/agent"}}}}
+
+    _redact_payload_for_remote(payload, config_dir=tmp_path, project=None)
+
+    assert payload["bom"]["metadata"]["component"]["name"] == "my-org/agent"

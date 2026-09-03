@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from typing import Any
 
 from tools.identity import is_mcp_package_launch_install_source, safe_unpinned_mcp_install_source
@@ -24,6 +25,14 @@ _URL_PATTERN_RE = re.compile(r"https?://[^\s,)]*", re.IGNORECASE)
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)(?:token|api[_-]?key|apikey|secret|password|authorization|auth[_-]?token)="
 )
+# A `-`/`--` flag whose name itself signals a credential (e.g. `--token`,
+# `--api-key`, `--discord-token`) — as opposed to `_SECRET_ASSIGNMENT_RE`,
+# which matches a `name=value` token. These take their value as the
+# following whitespace-delimited token, so `strip_credential_tokens` drops
+# the flag together with the token after it.
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)^-{1,2}[\w-]*(?:token|api[_-]?key|apikey|secret|password|authorization|auth[_-]?token)[\w-]*$"
+)
 _FORBIDDEN_NAME_RE = re.compile(
     r"(?i)(?:^|[:_.-])("
     r"env|environment|token|api[_-]?key|apikey|secret|password|authorization|"
@@ -31,6 +40,38 @@ _FORBIDDEN_NAME_RE = re.compile(
     r"raw[_-]?config|config[_-]?body|settings[_-]?json|mcp[_-]?json|plugin[_-]?json"
     r")(?:$|[:_.-])"
 )
+
+
+def strip_credential_tokens(value: str) -> str:
+    """Drop whitespace-delimited tokens that look like a credential
+    assignment, a known secret value, or a credential flag's value, keeping
+    the rest of the string intact.
+
+    Used to sanitize a raw MCP launch command (launcher + package + argv)
+    before it is surfaced as posture evidence: the mutable install
+    coordinate (e.g. `npx pkg@latest`) is safe to upload, but a credential
+    passed as a positional launch argument (e.g. `DISCORD_TOKEN=...` or
+    `--token supersecret`) is not. Filtering per-token — rather than
+    rejecting the whole string when any token matches — preserves the
+    coordinate that the mutable-install rule exists to report.
+    """
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
+    kept: list[str] = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if _SECRET_ASSIGNMENT_RE.search(token) or _SECRET_VALUE_RE.search(token):
+            continue
+        if _SECRET_FLAG_RE.match(token):
+            skip_next = True
+            continue
+        kept.append(token)
+    return shlex.join(kept)
 
 
 def enforce_remote_upload_contract(payload: dict[str, Any]) -> None:
@@ -97,42 +138,64 @@ def _validate_no_absolute_paths(payload: dict[str, Any]) -> None:
     """
     bom = payload.get("bom")
     if isinstance(bom, dict):
+        metadata = bom.get("metadata")
+        if isinstance(metadata, dict):
+            _check_openaca_properties(metadata.get("properties"), "$.bom.metadata.properties")
+            metadata_component = metadata.get("component")
+            if isinstance(metadata_component, dict):
+                _check_openaca_properties(
+                    metadata_component.get("properties"),
+                    "$.bom.metadata.component.properties",
+                )
+                # Covered by name, not by prefix filter — see ADR-0051.
+                # `_check_evidence_string_at` already applies the full rule set
+                # to a bare string.
+                name = metadata_component.get("name")
+                if isinstance(name, str):
+                    _check_evidence_string_at(name, "$.bom.metadata.component.name")
         for c_idx, component in enumerate(bom.get("components", []) or []):
             if not isinstance(component, dict):
                 continue
-            for p_idx, prop in enumerate(component.get("properties", []) or []):
-                if not isinstance(prop, dict):
-                    continue
-                name = prop.get("name")
-                if not isinstance(name, str) or not name.startswith("openaca:"):
-                    continue
-                value = prop.get("value")
-                if not isinstance(value, str):
-                    continue
-                location = f"$.bom.components[{c_idx}].properties[{p_idx}].value"
-                if _is_absolute_path(value):
-                    raise RemoteUploadContractError(f"{location} is an absolute path ({name!r})")
-                if value.lower().startswith("file://"):
-                    raise RemoteUploadContractError(
-                        f"{location} is a file:// URI (local path) ({name!r})"
-                    )
-                if _is_url_with_path_or_query(value):
-                    raise RemoteUploadContractError(
-                        f"{location} is a URL with a path or query ({name!r})"
-                    )
-                if _is_url_with_userinfo(value):
-                    raise RemoteUploadContractError(
-                        f"{location} is a URL with credentials in userinfo ({name!r})"
-                    )
+            _check_openaca_properties(
+                component.get("properties"), f"$.bom.components[{c_idx}].properties"
+            )
 
     _validate_evidence_strings(payload, "posture_findings")
     _validate_evidence_strings(payload, "observations")
+
+
+def _check_openaca_properties(properties: object, location: str) -> None:
+    if not isinstance(properties, list):
+        return
+    for index, prop in enumerate(properties):
+        if not isinstance(prop, dict):
+            continue
+        name = prop.get("name")
+        if not isinstance(name, str) or not name.startswith("openaca:"):
+            continue
+        value = prop.get("value")
+        if not isinstance(value, str):
+            continue
+        at = f"{location}[{index}].value"
+        if _is_absolute_path(value):
+            raise RemoteUploadContractError(f"{at} is an absolute path ({name!r})")
+        if value.lower().startswith("file://"):
+            raise RemoteUploadContractError(f"{at} is a file:// URI (local path) ({name!r})")
+        if _is_url_with_path_or_query(value):
+            raise RemoteUploadContractError(f"{at} is a URL with a path or query ({name!r})")
+        if _is_url_with_userinfo(value):
+            raise RemoteUploadContractError(
+                f"{at} is a URL with credentials in userinfo ({name!r})"
+            )
 
 
 def _validate_evidence_strings(payload: dict[str, Any], key: str) -> None:
     for f_idx, finding in enumerate(payload.get(key, []) or []):
         if not isinstance(finding, dict):
             continue
+        subject_coordinate = finding.get("subject_coordinate")
+        if isinstance(subject_coordinate, str):
+            _check_evidence_string_at(subject_coordinate, f"$.{key}[{f_idx}].subject_coordinate")
         for object_key in ("evidence", "declared_by", "source_specific", "taxonomies"):
             evidence = finding.get(object_key)
             if not isinstance(evidence, dict):
@@ -223,8 +286,6 @@ def _validate_component_properties(value: dict[Any, Any], path: str) -> None:
     component_purl = value.get("purl")
     graph_mcp_without_purl = (
         component_type == "mcp_server"
-        and isinstance(identity, str)
-        and identity.startswith("mcp-server/")
         and not component_purl
         and "openaca:transport" not in props_by_name
         and isinstance(install_source, str)

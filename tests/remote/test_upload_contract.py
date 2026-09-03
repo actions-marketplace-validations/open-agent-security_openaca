@@ -1,6 +1,26 @@
 import pytest
 
-from tools.remote.upload_contract import RemoteUploadContractError, enforce_remote_upload_contract
+from tools.remote.upload_contract import (
+    RemoteUploadContractError,
+    enforce_remote_upload_contract,
+    strip_credential_tokens,
+)
+
+
+def test_strip_credential_tokens_drops_a_credential_flag_and_its_value():
+    """A credential passed as a separate flag/value pair (`--token secret`)
+    has no `=` for `_SECRET_ASSIGNMENT_RE` to match and no known-prefix shape
+    for `_SECRET_VALUE_RE` to match, so it must be caught by flag name
+    instead — both the flag and the following value are dropped, the rest
+    of the launch command survives.
+    """
+    sanitized = strip_credential_tokens("npx -y @pkg/name --token supersecret")
+    assert sanitized == "npx -y @pkg/name"
+    assert "supersecret" not in sanitized
+
+    sanitized = strip_credential_tokens("npx -y @pkg/name --api-key supersecret --debug")
+    assert sanitized == "npx -y @pkg/name --debug"
+    assert "supersecret" not in sanitized
 
 
 def test_allows_relative_inventory_paths_and_bare_host_urls():
@@ -723,6 +743,33 @@ def test_rejects_file_uri_in_observation_declared_by():
     assert "file://" in str(exc.value)
 
 
+def test_rejects_absolute_path_in_observation_subject_coordinate():
+    """subject_coordinate falls back to a raw filesystem path for local skills
+    with no artifact coordinate or source-stable identity (SkillSpector); it
+    must be rejected as defense-in-depth alongside evidence/declared_by, since
+    _redact_payload_for_remote normalizes it before the enforcer runs.
+    """
+    payload = _payload(
+        observations=[
+            {
+                "source": "skillspector",
+                "source_version": "0.4.0",
+                "observation_id": "P1",
+                "severity": "HIGH",
+                "confidence": "medium",
+                "component_identity": "skill/deploy-helper",
+                "subject_coordinate": "/Users/alice/.claude/skills/deploy-helper/SKILL.md",
+                "summary": "Instruction override",
+                "evidence": {},
+                "declared_by": {},
+            }
+        ]
+    )
+    with pytest.raises(RemoteUploadContractError) as exc:
+        enforce_remote_upload_contract(payload)
+    assert "observations[0].subject_coordinate" in str(exc.value)
+
+
 def _payload(**overrides):
     payload = {
         "asset_id": "asset-123",
@@ -735,3 +782,70 @@ def _payload(**overrides):
     }
     payload.update(overrides)
     return payload
+
+
+# --- bom.metadata (ADR-0051) -------------------------------------------------
+
+
+def test_rejects_absolute_path_in_metadata_component_properties():
+    payload = {
+        "bom": {
+            "metadata": {
+                "component": {
+                    "properties": [{"name": "openaca:agent_id", "value": "/Users/alex/agents/a"}]
+                }
+            }
+        }
+    }
+
+    with pytest.raises(RemoteUploadContractError, match=r"metadata\.component"):
+        enforce_remote_upload_contract(payload)
+
+
+def test_rejects_absolute_path_in_bom_metadata_properties():
+    payload = {
+        "bom": {"metadata": {"properties": [{"name": "openaca:target", "value": "/Users/alex"}]}}
+    }
+
+    with pytest.raises(RemoteUploadContractError, match=r"metadata\.properties"):
+        enforce_remote_upload_contract(payload)
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        ("file:///Users/alex/agents/a", r"file://"),
+        ("https://host/agents/a", r"path or query"),
+        ("https://user:pass@host", r"userinfo"),
+    ],
+)
+def test_rejects_other_metadata_component_property_violations(value, match):
+    """`_check_openaca_properties` shares its full rule set (not just the
+    absolute-path check) across every call site, including the two new
+    metadata locations."""
+    payload = {
+        "bom": {
+            "metadata": {
+                "component": {"properties": [{"name": "openaca:agent_id", "value": value}]}
+            }
+        }
+    }
+
+    with pytest.raises(RemoteUploadContractError, match=match):
+        enforce_remote_upload_contract(payload)
+
+
+def test_rejects_absolute_path_in_metadata_component_name():
+    """Not `openaca:`-prefixed, so this proves the enforcer reaches the name
+    by name rather than by prefix filter (ADR-0051)."""
+    payload = {"bom": {"metadata": {"component": {"name": "/Users/alex/agents/payments"}}}}
+
+    with pytest.raises(RemoteUploadContractError, match=r"metadata\.component\.name"):
+        enforce_remote_upload_contract(payload)
+
+
+def test_accepts_a_slash_bearing_display_label():
+    """A legitimate label containing a slash is not a path and must pass."""
+    payload = {"bom": {"metadata": {"component": {"name": "my-org/agent"}}}}
+
+    enforce_remote_upload_contract(payload)

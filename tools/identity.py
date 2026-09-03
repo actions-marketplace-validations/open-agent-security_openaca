@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+import shlex
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -18,6 +21,7 @@ PURL_ECOSYSTEM_MAP = {
 PACKAGE_SOURCE_PURL_TYPES = frozenset({"npm", "pypi", "github", "docker"})
 _PACKAGE_FLAGS_BY_LAUNCHER = {
     "npx": frozenset({"--package", "-p"}),
+    "bunx": frozenset({"--package", "-p"}),
     "uvx": frozenset({"--from"}),
 }
 
@@ -81,11 +85,52 @@ def match_coordinate_for_bom(ref: Any) -> str | None:
     return candidate if isinstance(candidate, str) and candidate else None
 
 
+# uv global options that consume a separate value token.
+# Best-effort against the uv CLI as of mid-2026; missing entries cause
+# `uv <unknown-flag> <value> tool run X` to fall back instead of dispatching
+# as uvx — false negative, not false positive.  Mirrors _UV_VALUE_FLAGS in
+# mcp_json.py (which handles the separate command+args form at parse time).
+_UV_GLOBAL_VALUE_FLAGS = frozenset(
+    {
+        "--directory",
+        "--project",
+        "--config-file",
+        "--cache-dir",
+        "--python",
+        "--python-preference",
+        "--color",
+        "--default-index",
+        "--index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "--keyring-provider",
+        "--allow-insecure-host",
+        "--trusted-host",
+    }
+)
+
+
 def launcher_and_args(tokens: list[str]) -> tuple[str, list[str]]:
-    if len(tokens) >= 3 and tokens[:3] == ["uv", "tool", "run"]:
-        return "uvx", tokens[3:]
     if not tokens:
         return "", []
+    if tokens[0] == "uv":
+        # Walk past leading uv global options to find the actual subcommand,
+        # so `uv --offline tool run pkg` dispatches as uvx. Inline
+        # `--flag=value` tokens are consumed in one step (value is embedded).
+        i = 1
+        while i < len(tokens) and tokens[i].startswith("-"):
+            if "=" in tokens[i]:
+                i += 1
+            elif tokens[i] in _UV_GLOBAL_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+        if i + 1 < len(tokens) and tokens[i] == "tool" and tokens[i + 1] == "run":
+            return "uvx", tokens[i + 2 :]
+    if len(tokens) >= 2 and tokens[0] == "bun" and tokens[1] == "x":
+        # `bun x <pkg>` is the spaced form of `bunx <pkg>`.
+        return "bunx", tokens[2:]
     return tokens[0], tokens[1:]
 
 
@@ -96,12 +141,12 @@ def mcp_package_source(install_source: object) -> tuple[str, str, str] | None:
     if len(tokens) < 2:
         return None
     launcher, args = launcher_and_args(tokens)
-    if launcher not in ("npx", "uvx") or not args:
+    if launcher not in ("npx", "uvx", "bunx") or not args:
         return None
     package = _extract_mcp_package_from_args(launcher, args)
     if package is None:
         return None
-    ecosystem = "npm" if launcher == "npx" else "PyPI"
+    ecosystem = "npm" if launcher in ("npx", "bunx") else "PyPI"
     return launcher, ecosystem, package
 
 
@@ -162,6 +207,63 @@ def match_coordinates(ref: Any) -> list[MatchCoordinate]:
     return []
 
 
+_LAUNCHER_EXECUTABLE_EXTENSIONS = frozenset({"cmd", "exe", "bat", "ps1", "com"})
+
+
+def normalize_launcher_command(src: str) -> str:
+    """Reduce a full-path launcher to its bare command name so
+    `mcp_package_source` (which matches the launcher token exactly) recognizes
+    it — e.g. `/usr/local/bin/npx @scope/pkg` and `npx.cmd @scope/pkg` both ->
+    `npx @scope/pkg`. Only a *known Windows executable extension* is stripped;
+    a dotted local wrapper like `npx.sh` keeps its name so it is NOT mistaken
+    for the `npx` launcher (treating it as npx would attach a curated package's
+    capabilities to an unrelated wrapper — the false descriptor ADR-0041
+    forbids). Shell-aware so a quoted launcher path tokenizes cleanly; falls
+    back to a naive split on bad syntax.
+    """
+    try:
+        tokens = shlex.split(src)
+    except ValueError:
+        tokens = src.split()
+    if not tokens:
+        return src
+    launcher = Path(tokens[0]).name
+    base, dot, ext = launcher.rpartition(".")
+    if dot and ext.lower() in _LAUNCHER_EXECUTABLE_EXTENSIONS:
+        launcher = base
+    return " ".join([launcher, *tokens[1:]])
+
+
+def strip_package_version(ecosystem: object, package: str) -> str:
+    if ecosystem == "npm":
+        alias_marker = "@npm:"
+        alias_idx = package.find(alias_marker)
+        if alias_idx != -1:
+            # npm alias spec (`<alias>@npm:<real-name>[@version]`, e.g. from
+            # `npx <alias>@npm:<real-name>`): <alias> is a user-chosen label
+            # npm/npx accept for any package, so it is exactly the kind of
+            # untrusted local name ADR-0041 already treats as unreliable.
+            # Resolve to the real package name that actually gets installed
+            # and run, not the alias.
+            package = package[alias_idx + len(alias_marker) :]
+        if package.startswith("@"):
+            # A leading @scope/ is part of the name; the pin is a later @.
+            scope, sep, rest = package.partition("/")
+            if not sep:
+                return package
+            rest = rest.split("@", 1)[0]
+            return f"{scope}/{rest}"
+        return package.split("@", 1)[0]
+    if ecosystem == "PyPI":
+        # Strip PEP 508 extras (`[cli]`), env markers (`;`), and PEP 440 version
+        # specifiers (`==`, `>=`, `<`, `~=`, `!=`, `,`) so `fastmcp[cli]>=2` and
+        # `fastmcp==2.0` both reduce to `fastmcp` — parity with strip_launch_version.
+        marker = re.search(r"[(\[;]|[><=!~]", package)
+        if marker:
+            package = package[: marker.start()]
+    return package.split("@", 1)[0]
+
+
 def infer_unpinned_mcp_package(extra: dict[str, Any]) -> tuple[str, str] | None:
     if extra.get("component_type") != "mcp_server":
         return None
@@ -191,26 +293,162 @@ def safe_unpinned_mcp_install_source(
     return f"{launcher} {package}"
 
 
-def canonical_component_identity(ref: Any) -> Optional[str]:
-    component_type = (ref.extra or {}).get("component_type")
-    if component_type == "mcp_server":
-        server_name = _component_path_leaf(ref, "mcp_server")
-        if server_name:
-            return f"mcp-server/{server_name}"
-        if ref.component_identity and ref.component_identity.startswith("mcp-server/"):
-            return ref.component_identity
-        if ref.name:
-            return f"mcp-server/{ref.name}"
-
-    if ref.component_identity:
+def canonical_component_identity(
+    ref: Any,
+    *,
+    parent_identity: str | None = None,
+) -> Optional[str]:
+    extra = ref.extra or {}
+    if extra.get("_identity_finalized") is True:
         return ref.component_identity
 
+    component_type = (ref.extra or {}).get("component_type")
+    if component_type == "mcp_server":
+        package_identity = _role_qualified_package_identity("mcp-server", ref)
+        if package_identity:
+            return package_identity
+        if ref.component_identity and ref.component_identity.startswith("mcp-remote/"):
+            return ref.component_identity
+        private_identity = _plugin_private_identity(ref, "mcp-server", parent_identity)
+        if private_identity:
+            return private_identity
+        return None
+
+    if component_type == "plugin":
+        marketplace = extra.get("marketplace")
+        if isinstance(marketplace, str) and marketplace and ref.name:
+            return f"plugin/{marketplace}/{ref.name}"
+        if isinstance(ref.component_identity, str) and ref.component_identity.count("/") >= 2:
+            return ref.component_identity
+        return None
+
+    if component_type == "skill":
+        external_identity = _external_identity("skill", match_coordinate_for_bom(ref))
+        if external_identity:
+            return external_identity
+        provenance_identity = _skill_provenance_identity(ref)
+        if provenance_identity:
+            return provenance_identity
+        return _plugin_private_identity(ref, "skill", parent_identity)
+
+    if component_type in {"command", "agent", "hook"}:
+        return _plugin_private_identity(ref, str(component_type), parent_identity)
+
     if is_package_source_ref(ref):
-        ecosystem = canonical_ecosystem(ref.ecosystem)
-        if ecosystem and ref.name:
-            return f"package/{ecosystem}/{ref.name}"
+        return _role_qualified_package_identity("package", ref)
 
     return None
+
+
+def finalize_component_identity(
+    ref: Any,
+    *,
+    parent_identity: str | None = None,
+) -> Any:
+    """Freeze the source-stable identity selected for one graph node.
+
+    Parsers retain source facts and display aliases. Graph construction owns
+    containment, so this is the first layer that can decide whether a
+    source-less child belongs to a plugin's private namespace.
+    """
+    identity = canonical_component_identity(ref, parent_identity=parent_identity)
+    namespace = identity if identity and identity.startswith("plugin/") else parent_identity
+    extra = {**(ref.extra or {}), "_identity_finalized": True}
+    if namespace:
+        extra["_identity_namespace"] = namespace
+    return replace(
+        ref,
+        component_identity=identity,
+        extra=extra,
+    )
+
+
+def _role_qualified_package_identity(role: str, ref: Any) -> str | None:
+    install_source = (ref.extra or {}).get("install_source")
+    if isinstance(install_source, str):
+        install_source = normalize_launcher_command(install_source)
+    source = mcp_package_source(install_source)
+    normalized_name = None
+    ecosystem = None
+    if source is not None and (
+        not ref.ecosystem
+        or purl_type_for_ecosystem(ref.ecosystem) == purl_type_for_ecosystem(source[1])
+    ):
+        _launcher, ecosystem, package = source
+        normalized_name = strip_package_version(ecosystem, package)
+        if not _safe_package_name(normalized_name, allow_scope=ecosystem == "npm"):
+            # Not a registry package name (git URL, tarball URL, local folder —
+            # npm/uv both accept these as install specs). Fall back to the
+            # parser's own ref facts rather than minting a fake package identity.
+            normalized_name = None
+    if normalized_name is None:
+        if is_package_source_ref(ref):
+            ecosystem = ref.ecosystem
+            normalized_name = strip_package_version(ecosystem, ref.name)
+        else:
+            return None
+    canonical = canonical_ecosystem(ecosystem)
+    if not canonical or not normalized_name:
+        return None
+    if canonical == "pypi":
+        normalized_name = re.sub(r"[-_.]+", "-", normalized_name).lower()
+    return f"{role}/{canonical}/{normalized_name}"
+
+
+def _external_identity(role: str, coordinate: str | None) -> str | None:
+    if not coordinate:
+        return None
+    namespace, separator, value = coordinate.partition(":")
+    if separator and namespace and value:
+        return f"{role}/{namespace}/{value.lstrip('/')}"
+    encoded = quote(coordinate, safe="/@._-")
+    return f"{role}/external/{encoded}" if encoded else None
+
+
+def _skill_provenance_identity(ref: Any) -> str | None:
+    provenance = (ref.extra or {}).get("source_provenance")
+    if not isinstance(provenance, dict) or provenance.get("status") != "known":
+        return None
+    source_type = provenance.get("source_type")
+    source = provenance.get("source")
+    if not isinstance(source_type, str) or not isinstance(source, str) or not source:
+        return None
+    if source_type.lower() != "github":
+        return None
+    source = _normalize_github_source(source)
+    if not source:
+        return None
+    skill_path = provenance.get("skill_path")
+    leaf = skill_path if isinstance(skill_path, str) and skill_path else ref.name
+    if not isinstance(leaf, str) or not leaf:
+        return None
+    return f"skill/github/{source}/{leaf.strip('/')}"
+
+
+def _normalize_github_source(source: str) -> str:
+    value = source.strip().removesuffix(".git")
+    for prefix in (
+        "https://github.com/",
+        "http://github.com/",
+        "git+https://github.com/",
+        "github.com/",
+    ):
+        if value.lower().startswith(prefix):
+            return value[len(prefix) :].strip("/")
+    return value.strip("/")
+
+
+def _plugin_private_identity(
+    ref: Any,
+    role: str,
+    parent_identity: str | None,
+) -> str | None:
+    if not parent_identity or not parent_identity.startswith("plugin/"):
+        return None
+    name = ref.name or _component_path_leaf(ref, str((ref.extra or {}).get("component_type")))
+    if not isinstance(name, str) or not name:
+        return None
+    return f"{role}/{parent_identity}/{name}"
 
 
 def safe_pinned_mcp_install_source(

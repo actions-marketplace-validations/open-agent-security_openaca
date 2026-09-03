@@ -10,6 +10,10 @@ from typing import Any
 import click
 from jsonschema import Draft202012Validator
 
+from tools.agent_kinds import REGISTRY
+from tools.bom import AGENT_ROOT_PREFIX, OPENACA_BOM_SCHEMA_VERSION
+from tools.capability import COVERAGE_LEVELS, Capability
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "schema" / "openaca-bom.schema.json"
 
@@ -24,6 +28,7 @@ _COMPONENT_TYPES = {
     "skill",
 }
 _SCOPES = {"agent-component", "agent-dependency", "software-dependency"}
+_COMPOSITION_SOURCES = {"installed", "declared"}
 
 
 def load_schema() -> dict[str, Any]:
@@ -80,8 +85,9 @@ def check_semantics(doc: dict[str, Any]) -> list[str]:
             if isinstance(metadata_ref, str):
                 bom_refs.add(metadata_ref)
 
+    schema_version = _openaca_schema_version(doc)
     for index, component in enumerate(components):
-        errors.extend(_check_component(component, index))
+        errors.extend(_check_component(component, index, schema_version=schema_version))
 
     for index, dependency in enumerate(doc.get("dependencies") or []):
         if not isinstance(dependency, dict):
@@ -95,13 +101,143 @@ def check_semantics(doc: dict[str, Any]) -> list[str]:
                     f"dependencies[{index}]: dependency target {target!r} "
                     "does not match any component bom-ref"
                 )
+
+    errors.extend(check_agent_metadata(doc))
+    errors.extend(_check_agent_root_required(doc, schema_version=schema_version))
+    if isinstance(metadata, dict) and isinstance(metadata.get("component"), dict):
+        errors.extend(
+            _check_duplicate_openaca_properties(metadata["component"], "metadata.component")
+        )
+    for index, component in enumerate(components):
+        errors.extend(_check_duplicate_openaca_properties(component, f"components[{index}]"))
     return errors
 
 
-def _check_component(component: dict[str, Any], index: int) -> list[str]:
+def check_agent_metadata(doc: dict[str, Any]) -> list[str]:
+    """Invariants for an agent-rooted document.
+
+    The gate is `metadata.component`'s bom-ref prefix (ADR-0045), not
+    `openaca:target_type` — which agent BOMs no longer carry.
+    """
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, dict):
+        return []
+    component = metadata.get("component")
+    if not isinstance(component, dict):
+        return []
+    bom_ref = component.get("bom-ref")
+    if not isinstance(bom_ref, str) or not bom_ref.startswith(AGENT_ROOT_PREFIX):
+        return []
+
     errors: list[str] = []
     props = _properties_by_name(component)
-    if "openaca:identity" not in props:
+
+    agent_kind = props.get("openaca:agent_kind")
+    if not agent_kind:
+        errors.append("metadata.component: openaca:agent_kind is required on an agent BOM")
+
+    coverage = props.get("openaca:composition_coverage")
+    if coverage not in COVERAGE_LEVELS:
+        errors.append(
+            "metadata.component: openaca:composition_coverage must be one of "
+            f"{sorted(COVERAGE_LEVELS)}, got {coverage!r}"
+        )
+
+    source = props.get("openaca:composition_source")
+    if source not in _COMPOSITION_SOURCES:
+        errors.append(
+            "metadata.component: openaca:composition_source must be one of "
+            f"{sorted(_COMPOSITION_SOURCES)}, got {source!r}"
+        )
+
+    if agent_kind:
+        agent_id = props.get("openaca:agent_id")
+        expected = (
+            f"{AGENT_ROOT_PREFIX}{agent_kind}"
+            if agent_id is None
+            else f"{AGENT_ROOT_PREFIX}{agent_kind}/{agent_id}"
+        )
+        if bom_ref != expected:
+            errors.append(
+                f"metadata.component: bom-ref {bom_ref!r} is inconsistent with "
+                f"openaca:agent_kind/openaca:agent_id (expected {expected!r})"
+            )
+
+        cardinality = _kind_cardinality(agent_kind)
+        if cardinality == "singleton" and agent_id is not None:
+            errors.append(
+                f"metadata.component: kind {agent_kind!r} is singleton; "
+                "openaca:agent_id must be absent"
+            )
+        elif cardinality == "many_per_place" and not agent_id:
+            errors.append(
+                f"metadata.component: kind {agent_kind!r} has same-kind multiplicity; "
+                "openaca:agent_id is required"
+            )
+    return errors
+
+
+def _check_agent_root_required(doc: dict[str, Any], *, schema_version: str | None) -> list[str]:
+    """The agent-rooted shape and schema `0.5` imply each other (ADR-0044,
+    ADR-0045): `check_agent_metadata` only fires once `metadata.component`
+    already has a `root/`-prefixed bom-ref, so it has no opinion on a `0.5`
+    document that is missing one entirely, and nothing elsewhere checks the
+    reverse — a document with a valid agent root but a `0.4` (or earlier)
+    `openaca:schema_version` would otherwise be accepted as if it were the
+    legacy place-rooted shape it explicitly is not. Reject both directions of
+    the mismatch here."""
+    metadata = doc.get("metadata")
+    component = metadata.get("component") if isinstance(metadata, dict) else None
+    bom_ref = component.get("bom-ref") if isinstance(component, dict) else None
+    is_agent_rooted = isinstance(bom_ref, str) and bom_ref.startswith(AGENT_ROOT_PREFIX)
+    if schema_version == OPENACA_BOM_SCHEMA_VERSION and not is_agent_rooted:
+        return [
+            f"metadata.component with a {AGENT_ROOT_PREFIX!r}-prefixed bom-ref is required "
+            f"when openaca:schema_version is {OPENACA_BOM_SCHEMA_VERSION!r}"
+        ]
+    is_other_version = schema_version is not None and schema_version != OPENACA_BOM_SCHEMA_VERSION
+    if is_other_version and is_agent_rooted:
+        return [
+            f"metadata.component with a {AGENT_ROOT_PREFIX!r}-prefixed bom-ref requires "
+            f"openaca:schema_version {OPENACA_BOM_SCHEMA_VERSION!r}, got {schema_version!r}"
+        ]
+    return []
+
+
+def _kind_cardinality(agent_kind: str) -> str | None:
+    """`None` means the kind is unknown to this build's registry — third-party
+    kinds this scanner has never registered are not a lint failure; there is
+    nothing to check the discriminator against."""
+    for kind in REGISTRY:
+        if kind.id == agent_kind:
+            return kind.cardinality
+    return None
+
+
+def _check_duplicate_openaca_properties(component: dict[str, Any], label: str) -> list[str]:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for prop in component.get("properties") or []:
+        if not isinstance(prop, dict):
+            continue
+        name = prop.get("name")
+        if not isinstance(name, str) or not name.startswith("openaca:"):
+            continue
+        if name in seen:
+            duplicates.add(name)
+        seen.add(name)
+    return [f"{label}: {name!r} appears more than once" for name in sorted(duplicates)]
+
+
+def _check_component(
+    component: dict[str, Any],
+    index: int,
+    *,
+    schema_version: str | None,
+) -> list[str]:
+    errors: list[str] = []
+    props = _properties_by_name(component)
+    if schema_version in {"0.1", "0.2", "0.3"} and "openaca:identity" not in props:
         errors.append(f"components[{index}] must have openaca:identity")
 
     component_type = props.get("openaca:component_type")
@@ -113,6 +249,49 @@ def _check_component(component: dict[str, Any], index: int) -> list[str]:
     scope = props.get("openaca:scope")
     if scope is not None and scope not in _SCOPES:
         errors.append(f"components[{index}]: openaca:scope {scope!r} is not recognized")
+
+    errors.extend(_check_capability_descriptors(props, index))
+    return errors
+
+
+def _openaca_schema_version(doc: dict[str, Any]) -> str | None:
+    metadata = doc.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    return _properties_by_name(metadata).get("openaca:schema_version")
+
+
+def _check_capability_descriptors(props: dict[str, str], index: int) -> list[str]:
+    errors: list[str] = []
+    coverage = props.get("openaca:capability_coverage")
+    if coverage is not None and coverage not in COVERAGE_LEVELS:
+        errors.append(
+            f"components[{index}]: openaca:capability_coverage {coverage!r} is not recognized"
+        )
+
+    capabilities_raw = props.get("openaca:capabilities")
+    if (capabilities_raw is None) != (coverage is None):
+        errors.append(
+            f"components[{index}]: openaca:capabilities and openaca:capability_coverage "
+            "must both be present or both absent"
+        )
+    if capabilities_raw is None:
+        return errors
+    try:
+        capabilities = json.loads(capabilities_raw)
+    except json.JSONDecodeError:
+        errors.append(f"components[{index}]: openaca:capabilities is not valid JSON")
+        return errors
+    if not isinstance(capabilities, list):
+        errors.append(f"components[{index}]: openaca:capabilities must be a JSON array")
+        return errors
+    for entry_index, entry in enumerate(capabilities):
+        try:
+            Capability.from_dict(entry)
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(
+                f"components[{index}]: openaca:capabilities[{entry_index}] is invalid: {exc}"
+            )
     return errors
 
 

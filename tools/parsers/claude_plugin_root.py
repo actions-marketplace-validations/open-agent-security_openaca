@@ -5,9 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from pathspec import GitIgnoreSpec
+
 from tools.component_ref import ComponentRef
+from tools.graph import record_gap
 from tools.parsers import claude_command_agent, claude_skill, hooks_json, mcp_json
 from tools.parsers.claude_command_agent import Kind
+from tools.parsers.gitignore import is_ignored
 from tools.parsers.mcp_json import parse_mcp_servers
 
 
@@ -37,7 +41,11 @@ def walk_plugin_root(
     )
     refs.extend(_parse_default_mcp(plugin_root, refs))
     refs.extend(_parse_bundled_skills(plugin_root, plugin_data))
-    refs.extend(_parse_bundled_hooks(plugin_root, plugin_data, plugin_name))
+    refs.extend(
+        _parse_bundled_hooks(
+            plugin_root, plugin_data, plugin_name, plugin_json_path=plugin_json_path
+        )
+    )
     refs.extend(_parse_bundled_command_agents(plugin_root, plugin_data, plugin_name))
     return refs
 
@@ -60,60 +68,141 @@ def _parse_manifest_refs(
     *,
     plugin_json_path: Path,
     plugin_root: Path,
+    warnings: list[str] | None = None,
 ) -> list[ComponentRef]:
     refs: list[ComponentRef] = []
-    deps = data.get("dependencies")
-    if isinstance(deps, list):
-        for i, dep in enumerate(deps):
-            locator = f"$.dependencies[{i}]"
-            if isinstance(dep, str):
-                refs.append(
-                    ComponentRef(
-                        component_identity=f"plugin-dep/{dep}",
-                        source_manifest=str(plugin_json_path),
-                        source_locator=locator,
-                    )
+    if "dependencies" in data:
+        deps = data["dependencies"]
+        if not isinstance(deps, list):
+            if warnings is not None:
+                record_gap(
+                    warnings, f"could not parse {plugin_json_path}: dependencies must be a list"
                 )
-            elif isinstance(dep, dict) and dep.get("name"):
-                ident = f"plugin-dep/{dep['name']}"
-                if dep.get("version"):
-                    ident = f"{ident}@{dep['version']}"
-                refs.append(
-                    ComponentRef(
-                        component_identity=ident,
-                        source_manifest=str(plugin_json_path),
-                        source_locator=locator,
+        else:
+            for i, dep in enumerate(deps):
+                locator = f"$.dependencies[{i}]"
+                if isinstance(dep, str) and dep:
+                    refs.append(
+                        ComponentRef(
+                            name=dep,
+                            component_identity=f"plugin-dep/{dep}",
+                            source_manifest=str(plugin_json_path),
+                            source_locator=locator,
+                        )
                     )
-                )
+                    continue
+                if isinstance(dep, dict):
+                    name = dep.get("name")
+                    version = dep.get("version")
+                    if (
+                        isinstance(name, str)
+                        and name
+                        and (version is None or isinstance(version, str))
+                    ):
+                        ident = f"plugin-dep/{name}"
+                        if version:
+                            ident = f"{ident}@{version}"
+                        refs.append(
+                            ComponentRef(
+                                name=name,
+                                component_identity=ident,
+                                source_manifest=str(plugin_json_path),
+                                source_locator=locator,
+                            )
+                        )
+                        continue
+                if warnings is not None:
+                    record_gap(
+                        warnings,
+                        f"could not parse {plugin_json_path}: {locator} must be a "
+                        "dependency string or object with a string name",
+                    )
 
-    servers = data.get("mcpServers")
-    if isinstance(servers, dict):
-        refs.extend(
-            parse_mcp_servers(
-                servers,
-                source_manifest=str(plugin_json_path),
-                locator_prefix="$.mcpServers (inlined)",
-            )
-        )
-    elif isinstance(servers, str):
-        referenced = resolve_within(plugin_root, servers)
-        if referenced is not None and referenced.exists():
+    if "mcpServers" in data:
+        servers = data["mcpServers"]
+        if isinstance(servers, dict):
             try:
-                file_refs = mcp_json.parse(referenced)
-            except Exception:
-                file_refs = []
-            refs.extend(file_refs)
+                refs.extend(
+                    parse_mcp_servers(
+                        servers,
+                        source_manifest=str(plugin_json_path),
+                        locator_prefix="$.mcpServers (inlined)",
+                        strict=warnings is not None,
+                    )
+                )
+            except ValueError as exc:
+                if warnings is not None:
+                    record_gap(warnings, f"could not parse {plugin_json_path}: {exc}")
+        elif isinstance(servers, str):
+            referenced = resolve_within(plugin_root, servers)
+            if referenced is None or not referenced.is_file():
+                if warnings is not None:
+                    record_gap(
+                        warnings,
+                        f"could not parse {servers}: referenced MCP manifest is unavailable",
+                    )
+            else:
+                try:
+                    file_refs = mcp_json.parse(referenced, strict=warnings is not None)
+                except Exception as exc:
+                    if warnings is not None:
+                        record_gap(warnings, f"could not parse {referenced}: {exc}")
+                    file_refs = []
+                refs.extend(file_refs)
+        elif warnings is not None:
+            record_gap(
+                warnings,
+                f"could not parse {plugin_json_path}: mcpServers must be an object or path",
+            )
     return refs
 
 
-def _parse_default_mcp(plugin_root: Path, existing_refs: list[ComponentRef]) -> list[ComponentRef]:
-    default_mcp = resolve_within(plugin_root, ".mcp.json")
-    if default_mcp is None or not default_mcp.is_file():
+def _parse_default_mcp(
+    plugin_root: Path,
+    existing_refs: list[ComponentRef],
+    *,
+    warnings: list[str] | None = None,
+    mcp_filenames: tuple[str, ...] = (".mcp.json",),
+    eval_root: Path | None = None,
+    spec: GitIgnoreSpec | None = None,
+) -> list[ComponentRef]:
+    """Folder discovery for the plugin's bundled MCP manifest.
+
+    `mcp_filenames` is an ORDERED candidate list, not a single name: Cursor's
+    folder discovery accepts root `mcp.json` OR `.mcp.json` (both, never
+    merged — the first that resolves to a file wins). Claude Code passes a
+    one-element tuple, so this is behavior-preserving there.
+
+    `eval_root`/`spec` (default `None` = no filtering, matching endpoint-mode
+    callers) exclude a gitignored candidate from the ordered selection BEFORE
+    a winner is picked: without this, a gitignored higher-precedence filename
+    (e.g. `mcp.json`) would still win here, its refs would then be dropped by
+    the caller's final gitignore filter on `ref.source_manifest`, and the
+    unignored lower-precedence filename (`.mcp.json`) would never be tried —
+    losing the bundled MCP servers entirely instead of falling back to it.
+    """
+    default_mcp: Path | None = None
+    for mcp_filename in mcp_filenames:
+        candidate = resolve_within(plugin_root, mcp_filename)
+        if candidate is None or not candidate.is_file():
+            continue
+        if eval_root is not None:
+            try:
+                rel = candidate.relative_to(eval_root.resolve())
+            except (OSError, RuntimeError, ValueError):
+                rel = None
+            if rel is not None and is_ignored(rel, spec):
+                continue
+        default_mcp = candidate
+        break
+    if default_mcp is None:
         return []
     already_seen = {(_source_manifest_key(r), r.component_identity) for r in existing_refs}
     try:
-        mcp_refs = mcp_json.parse(default_mcp)
-    except Exception:
+        mcp_refs = mcp_json.parse(default_mcp, strict=warnings is not None)
+    except Exception as exc:
+        if warnings is not None:
+            record_gap(warnings, f"could not parse {default_mcp}: {exc}")
         return []
     out: list[ComponentRef] = []
     for ref in mcp_refs:
@@ -180,44 +269,78 @@ def _parse_bundled_skills(plugin_root: Path, data: dict) -> list[ComponentRef]:
     return refs
 
 
-def _parse_bundled_hooks(plugin_root: Path, data: dict, plugin_name: str) -> list[ComponentRef]:
+def _parse_bundled_hooks(
+    plugin_root: Path,
+    data: dict,
+    plugin_name: str,
+    *,
+    warnings: list[str] | None = None,
+    plugin_json_path: Path,
+    hooks_filename: str = "hooks/hooks.json",
+) -> list[ComponentRef]:
     refs: list[ComponentRef] = []
     walked_hook_files: set[Path] = set()
-    default_hooks = resolve_within(plugin_root, "hooks/hooks.json")
+    default_hooks = resolve_within(plugin_root, hooks_filename)
     if default_hooks is not None and default_hooks.is_file():
         walked_hook_files.add(default_hooks.resolve())
-        refs.extend(
-            hooks_json.parse_plugin_hooks(
-                default_hooks,
-                plugin_name=plugin_name,
+        try:
+            refs.extend(
+                hooks_json.parse_plugin_hooks(
+                    default_hooks,
+                    plugin_name=plugin_name,
+                    strict=True,
+                )
             )
-        )
+        except Exception as exc:
+            if warnings is not None:
+                record_gap(warnings, f"could not parse {default_hooks}: {exc}")
     inline_hooks = data.get("hooks")
-    plugin_json_path = plugin_root / ".claude-plugin" / "plugin.json"
     if isinstance(inline_hooks, dict):
-        refs.extend(
-            hooks_json.parse_plugin_hooks_inline(
-                hooks_block=inline_hooks,
-                plugin_name=plugin_name,
-                source_manifest=str(plugin_json_path),
+        try:
+            refs.extend(
+                hooks_json.parse_plugin_hooks_inline(
+                    hooks_block=inline_hooks,
+                    plugin_name=plugin_name,
+                    source_manifest=str(plugin_json_path),
+                    strict=warnings is not None,
+                )
             )
-        )
+        except ValueError as exc:
+            if warnings is not None:
+                record_gap(warnings, f"could not parse {plugin_json_path}: {exc}")
     elif isinstance(inline_hooks, str):
         custom_hooks_file = resolve_within(plugin_root, inline_hooks)
         if custom_hooks_file is not None and custom_hooks_file.is_file():
             resolved = custom_hooks_file.resolve()
             if resolved not in walked_hook_files:
-                refs.extend(
-                    hooks_json.parse_plugin_hooks(
-                        custom_hooks_file,
-                        plugin_name=plugin_name,
+                try:
+                    refs.extend(
+                        hooks_json.parse_plugin_hooks(
+                            custom_hooks_file,
+                            plugin_name=plugin_name,
+                            strict=True,
+                        )
                     )
-                )
+                except Exception as exc:
+                    if warnings is not None:
+                        record_gap(warnings, f"could not parse {custom_hooks_file}: {exc}")
+        elif warnings is not None:
+            record_gap(
+                warnings, f"could not parse {inline_hooks}: referenced hook manifest is unavailable"
+            )
+    elif "hooks" in data and warnings is not None:
+        record_gap(warnings, f"could not parse {plugin_json_path}: hooks must be an object or path")
     return refs
 
 
 def _parse_bundled_command_agents(
-    plugin_root: Path, data: dict, plugin_name: str
+    plugin_root: Path,
+    data: dict,
+    plugin_name: str,
+    *,
+    warnings: list[str] | None = None,
+    commands_dir: str = "commands",
+    agents_dir: str = "agents",
 ) -> list[ComponentRef]:
     refs: list[ComponentRef] = []
     try:
@@ -225,8 +348,8 @@ def _parse_bundled_command_agents(
     except (OSError, RuntimeError):
         return refs
     surfaces: tuple[tuple[Kind, str, str], ...] = (
-        ("command", "commands", "commands"),
-        ("agent", "agents", "agents"),
+        ("command", commands_dir, "commands"),
+        ("agent", agents_dir, "agents"),
     )
     for kind, default_subdir, plugin_key in surfaces:
         dirs: list[Path] = []
@@ -250,6 +373,7 @@ def _parse_bundled_command_agents(
                     kind=kind,
                     plugin_name=plugin_name,
                     plugin_root_resolved=plugin_root_resolved,
+                    warnings=warnings,
                 )
             )
     return refs
@@ -261,6 +385,7 @@ def _enumerate_bundled_command_agent_dir(
     kind: Kind,
     plugin_name: str,
     plugin_root_resolved: Path,
+    warnings: list[str] | None = None,
 ) -> list[ComponentRef]:
     refs: list[ComponentRef] = []
     try:
@@ -274,11 +399,16 @@ def _enumerate_bundled_command_agent_dir(
             continue
         if not child_resolved.is_relative_to(plugin_root_resolved):
             continue
-        refs.extend(
-            claude_command_agent.parse_file(
-                child,
-                kind=kind,
-                scope_owner=plugin_name,
+        try:
+            refs.extend(
+                claude_command_agent.parse_file(
+                    child,
+                    kind=kind,
+                    scope_owner=plugin_name,
+                    strict=warnings is not None and kind == "agent",
+                )
             )
-        )
+        except Exception as exc:
+            if warnings is not None:
+                record_gap(warnings, f"could not parse agent definition {child}: {exc}")
     return refs

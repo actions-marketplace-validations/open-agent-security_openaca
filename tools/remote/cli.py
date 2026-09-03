@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-import os
+import json
 from pathlib import Path
 
 import click
 import httpx
 
+from tools.cli_kind import kind_option, require_kind_for_config_dir
+from tools.policy import PolicyEvaluationError, PolicyValidationError, parse
+from tools.policy_cli import compile_endpoint_policy, emit_policy_report
 from tools.remote.client import RemoteClient, RemoteClientError
 from tools.remote.collector import (
     CollectError,
+    build_endpoint_dry_run_payloads,
     clear_pending_uploads,
     collect_endpoint,
 )
@@ -20,11 +24,12 @@ from tools.remote.config import (
     load_remote_config,
     save_remote_config,
 )
+from tools.remote.upload_contract import RemoteUploadContractError
 
 
 @click.group()
 def main() -> None:
-    """Configure opt-in remote uploads."""
+    """Configure remote endpoint services."""
 
 
 @main.command()
@@ -82,7 +87,16 @@ def status() -> None:
         raise click.ClickException(str(exc)) from exc
 
     click.echo(f"Asset: {asset.display_name} ({asset.id})")
-    click.echo(f"Latest BOM: {asset.latest_bom_id or 'none'}")
+    # Per agent, because an asset has no BOM of its own: one upload per agent
+    # kind, each with its own id. Reading the asset-level id Fleet removed is
+    # why this line said "Latest BOM: none" right after a successful upload.
+    if asset.agents:
+        click.echo("Latest BOM:")
+        for agent in asset.agents:
+            coverage = f" ({agent.composition_coverage})" if agent.composition_coverage else ""
+            click.echo(f"  {agent.agent_kind}: {agent.latest_bom_id or 'none'}{coverage}")
+    else:
+        click.echo("Latest BOM: none — no agent has synced yet")
     click.echo(f"Last seen: {asset.last_seen_at or 'never'}")
     click.echo(f"Components: {asset.component_count} components")
 
@@ -92,18 +106,91 @@ def sync() -> None:
     """Collect and upload remote data."""
 
 
+@main.group()
+def policy() -> None:
+    """Fetch and compile the organization policy for one endpoint."""
+
+
+@policy.command()
+@click.option("--target", type=click.Path(file_okay=False, path_type=Path), required=True)
+@click.option("--project", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--host", type=click.Choice(["claude"]), required=True)
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--managed-settings-dir", type=click.Path(file_okay=False, path_type=Path))
+@click.option("--dry-run", is_flag=True)
+@click.option("--format", "output_format", type=click.Choice(["text", "json"]), default="text")
+def compile(
+    target: Path,
+    project: Path | None,
+    host: str,
+    output: Path | None,
+    managed_settings_dir: Path | None,
+    dry_run: bool,
+    output_format: str,
+) -> None:
+    """Fetch the organization policy and compile it for one endpoint."""
+    if output is None and not dry_run:
+        raise click.UsageError("--output is required unless --dry-run is set")
+    try:
+        config = load_remote_config(get_config_path())
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if config.token is None:
+        raise click.ClickException(
+            "Remote is not configured; run openaca remote configure --token <TOKEN>"
+        )
+
+    client = RemoteClient(api_url=config.api_url, token=config.token)
+    try:
+        document = client.get_policy_document()
+        if document is None:
+            raise click.ClickException("Remote has no policy; existing artifact was not changed")
+        policy_document = parse(document)
+        compilation = compile_endpoint_policy(
+            policy_document,
+            target=target,
+            project=project,
+            output=output,
+            managed_settings_dir=managed_settings_dir,
+            dry_run=dry_run,
+        )
+    except httpx.TransportError as exc:
+        raise click.ClickException(f"Remote API unreachable: {exc}") from exc
+    except (RemoteClientError, PolicyValidationError, PolicyEvaluationError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    emit_policy_report(compilation, output_format)
+    if project is None:
+        click.echo(
+            "note: project-local configuration was not scanned; pass --project to include it",
+            err=True,
+        )
+
+
 @sync.command()
+@kind_option
 @click.option(
     "--config-dir",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     default=None,
-    help="Agent host config directory. Defaults to $CLAUDE_CONFIG_DIR, else ~/.claude.",
+    help=(
+        "Agent host config directory for the kind selected with --kind. "
+        "Requires --kind. Each kind resolves its own default root when "
+        "omitted (Claude Code: $CLAUDE_CONFIG_DIR, else ~/.claude; Cursor: "
+        "~/.cursor)."
+    ),
 )
 @click.option(
     "--project",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     default=None,
     help="Project root whose .claude settings/skills/MCPs are layered into endpoint resolution.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Print the payload that would be uploaded, as NDJSON, and exit without uploading.",
 )
 @click.option("--quiet", is_flag=True, default=False, help="Minimize scheduled-run output.")
 @click.option(
@@ -120,16 +207,28 @@ def sync() -> None:
     help="Run an optional external scanner before upload. May be repeated.",
 )
 def endpoint(
+    kind: str | None,
     config_dir: Path | None,
     project: Path | None,
+    dry_run: bool,
     quiet: bool,
     allow_offline_cache: bool,
     external_scanners: tuple[str, ...],
 ) -> None:
     """Sync endpoint composition to the configured remote."""
+    require_kind_for_config_dir(kind, config_dir)
+    if dry_run:
+        _dry_run_endpoint(
+            config_dir=config_dir,
+            kind_id=kind,
+            project=project,
+            external_scanners=external_scanners,
+        )
+        return
     try:
-        result = collect_endpoint(
-            config_dir=_resolve_endpoint_config_dir(config_dir),
+        results = collect_endpoint(
+            config_dir=config_dir,
+            kind_id=kind,
             project=project,
             quiet=quiet,
             allow_offline_cache=allow_offline_cache,
@@ -139,7 +238,48 @@ def endpoint(
         if not quiet:
             click.echo(str(exc), err=True)
         raise click.exceptions.Exit(exc.exit_code) from exc
-    _print_upload_result(result)
+    except RemoteUploadContractError as exc:
+        if not quiet:
+            click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(1) from exc
+    _print_upload_results(results)
+
+
+def _dry_run_endpoint(
+    *,
+    config_dir: Path | None,
+    kind_id: str | None,
+    project: Path | None,
+    external_scanners: tuple[str, ...],
+) -> None:
+    """Print what a sync would upload, one payload per line.
+
+    NDJSON rather than a wrapper object: one payload is a single line and
+    therefore still whole JSON for `jq` and `json.load`, and the shape does
+    not change when a scan resolves several agents. Nothing else goes to
+    stdout, so the preview stays pipeable.
+    """
+    try:
+        payloads = build_endpoint_dry_run_payloads(
+            config_dir=config_dir,
+            kind_id=kind_id,
+            project=project,
+            external_scanners=external_scanners,
+        )
+    except CollectError as exc:
+        click.echo(str(exc), err=True)
+        raise click.exceptions.Exit(exc.exit_code) from exc
+    except (ConfigError, RemoteUploadContractError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    for payload in payloads:
+        click.echo(json.dumps(payload, sort_keys=True))
+
+
+def _print_upload_results(results) -> None:
+    for index, result in enumerate(results):
+        if index:
+            click.echo("")
+        _print_upload_result(result)
 
 
 def _print_upload_result(result) -> None:
@@ -147,17 +287,9 @@ def _print_upload_result(result) -> None:
     click.echo(f"Asset: {result.asset_id}")
     click.echo(f"Components: {result.component_count}")
     click.echo(f"Findings: {result.finding_count}")
-    click.echo(f"Policy violations: {result.policy_violation_count}")
+    if result.policy_violation_count is not None:
+        click.echo(f"Policy violations: {result.policy_violation_count}")
     click.echo(f"Dashboard: {result.dashboard_url}")
-
-
-def _resolve_endpoint_config_dir(config_dir: Path | None) -> Path:
-    if config_dir is not None:
-        return config_dir.expanduser()
-    configured = os.environ.get("CLAUDE_CONFIG_DIR")
-    if configured:
-        return Path(configured).expanduser()
-    return Path.home() / ".claude"
 
 
 def _mask_token(token: str) -> str:

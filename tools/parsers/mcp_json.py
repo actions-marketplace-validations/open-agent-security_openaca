@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -416,15 +417,23 @@ _UV_VALUE_FLAGS = frozenset(
 
 
 def _command_dispatch(command: str | None, args: list[str]) -> tuple[str, list[str]]:
-    """Normalize `uv tool run <pkg>` into the equivalent `uvx <pkg>` form.
+    """Normalize `uv tool run <pkg>` and `bun x <pkg>` into the equivalent
+    `uvx <pkg>` / `bunx <pkg>` runner forms.
 
     Walks past leading uv global options to find the actual subcommand,
     so `uv --offline tool run weather-mcp==0.5.0` dispatches but
     `uv --directory tool run python` (directory literally named `tool`,
     then `run python`) does NOT. Returns (effective_command, effective_args).
     """
-    if not command or _classify_command(command) != "uv":
-        return command or "", args
+    if not command:
+        return "", args
+    classified = _classify_command(command)
+    if classified == "bun" and args[:1] == ["x"]:
+        # `bun x <pkg>` is the spaced alias of `bunx <pkg>` (mirrors
+        # identity.launcher_and_args, which normalizes the joined-string form).
+        return "bunx", args[1:]
+    if classified != "uv":
+        return command, args
     i = 0
     while i < len(args) and args[i].startswith("-"):
         if "=" in args[i]:
@@ -457,16 +466,25 @@ def parse_mcp_servers(
     servers: dict,
     source_manifest: str,
     locator_prefix: str = "$.mcpServers",
-    runtime_hosts: list[str] | None = None,
+    *,
+    strict: bool = False,
 ) -> list[ComponentRef]:
-    """Convert an `mcpServers`/`servers` dict into ComponentRefs."""
+    """Convert an `mcpServers`/`servers` dict into ComponentRefs.
+
+    Parsers do not know the runtime: which agent loads this file is a property
+    of the agent that read it, and the BOM's subject carries it (ADR-0044).
+    """
     if not isinstance(servers, dict):
+        if strict:
+            raise ValueError("MCP servers must be an object")
         return []
-    if runtime_hosts is None:
-        runtime_hosts = ["claude-code"]
     refs: list[ComponentRef] = []
     for server_name, entry in servers.items():
+        if strict and not isinstance(server_name, str):
+            raise ValueError("MCP server names must be strings")
         if not isinstance(entry, dict):
+            if strict:
+                raise ValueError(f"MCP server {server_name!r} must be an object")
             continue
         if entry.get("disabled") is True:
             continue
@@ -483,19 +501,26 @@ def parse_mcp_servers(
                 server_name=server_name,
                 source_manifest=source_manifest,
                 locator=locator,
-                runtime_hosts=runtime_hosts,
             )
             if remote_ref is not None:
                 refs.append(remote_ref)
+            elif strict:
+                raise ValueError(f"MCP server {server_name!r} has an invalid URL")
             continue
         raw_command = entry.get("command")
-        raw_args = entry.get("args") or []
+        raw_args = entry.get("args", [])
         if not isinstance(raw_args, list):
+            if strict:
+                raise ValueError(f"MCP server {server_name!r} args must be an array")
             raw_args = []
+        if strict and any(not isinstance(arg, str) for arg in raw_args):
+            raise ValueError(f"MCP server {server_name!r} args must be strings")
         # Drop any non-string elements: `_extract_flag_value` and
         # `_positional_args` call `.startswith()` on each arg, so a stray
         # `null`, integer, or nested object would AttributeError mid-scan.
         raw_args = [a for a in raw_args if isinstance(a, str)]
+        if strict and (not isinstance(raw_command, str) or not raw_command):
+            raise ValueError(f"MCP server {server_name!r} must have a command or URL")
         command, args = _command_dispatch(
             raw_command if isinstance(raw_command, str) else None,
             raw_args,
@@ -516,9 +541,7 @@ def parse_mcp_servers(
                         version=version,
                         source_manifest=source_manifest,
                         source_locator=locator,
-                        extra=_mcp_ref_extra(
-                            source_manifest, install_source, server_name, runtime_hosts
-                        ),
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                     )
                 )
             elif name:
@@ -528,9 +551,7 @@ def parse_mcp_servers(
                         name=name,
                         source_manifest=source_manifest,
                         source_locator=locator,
-                        extra=_mcp_ref_extra(
-                            source_manifest, install_source, server_name, runtime_hosts
-                        ),
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                     )
                 )
         elif cmd_class == "uvx":
@@ -538,7 +559,7 @@ def parse_mcp_servers(
                 args
             )
             if github_name:
-                extra = _mcp_ref_extra(source_manifest, install_source, server_name, runtime_hosts)
+                extra = _mcp_ref_extra(source_manifest, install_source, server_name)
                 if github_subdirectory is not None:
                     extra["source_subdirectory"] = github_subdirectory
                 if github_ref is not None:
@@ -563,9 +584,7 @@ def parse_mcp_servers(
                             version=version,
                             source_manifest=source_manifest,
                             source_locator=locator,
-                            extra=_mcp_ref_extra(
-                                source_manifest, install_source, server_name, runtime_hosts
-                            ),
+                            extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                         )
                     )
                 elif name:
@@ -575,11 +594,32 @@ def parse_mcp_servers(
                             name=name,
                             source_manifest=source_manifest,
                             source_locator=locator,
-                            extra=_mcp_ref_extra(
-                                source_manifest, install_source, server_name, runtime_hosts
-                            ),
+                            extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                         )
                     )
+        elif cmd_class == "bunx":
+            name, version = _parse_npx_args(args)
+            if name and version:
+                refs.append(
+                    ComponentRef(
+                        ecosystem="npm",
+                        name=name,
+                        version=version,
+                        source_manifest=source_manifest,
+                        source_locator=locator,
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
+                    )
+                )
+            elif name:
+                refs.append(
+                    ComponentRef(
+                        ecosystem="npm",
+                        name=name,
+                        source_manifest=source_manifest,
+                        source_locator=locator,
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
+                    )
+                )
         elif cmd_class == "docker":
             name, version = _parse_docker_run_image(args)
             if name:
@@ -590,9 +630,7 @@ def parse_mcp_servers(
                         version=version,
                         source_manifest=source_manifest,
                         source_locator=locator,
-                        extra=_mcp_ref_extra(
-                            source_manifest, install_source, server_name, runtime_hosts
-                        ),
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                     )
                 )
             else:
@@ -601,9 +639,7 @@ def parse_mcp_servers(
                         component_identity=f"mcp-stdio/binary:{command}",
                         source_manifest=source_manifest,
                         source_locator=locator,
-                        extra=_mcp_ref_extra(
-                            source_manifest, install_source, server_name, runtime_hosts
-                        ),
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                     )
                 )
         elif command:
@@ -614,9 +650,7 @@ def parse_mcp_servers(
                         component_identity=local_identity,
                         source_manifest=source_manifest,
                         source_locator=locator,
-                        extra=_mcp_ref_extra(
-                            source_manifest, install_source, server_name, runtime_hosts
-                        ),
+                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                     )
                 )
                 continue
@@ -625,9 +659,7 @@ def parse_mcp_servers(
                     component_identity=f"mcp-stdio/binary:{command}",
                     source_manifest=source_manifest,
                     source_locator=locator,
-                    extra=_mcp_ref_extra(
-                        source_manifest, install_source, server_name, runtime_hosts
-                    ),
+                    extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                 )
             )
     return refs
@@ -637,11 +669,9 @@ def _mcp_ref_extra(
     source_manifest: str,
     install_source: str,
     server_name: str,
-    runtime_hosts: list[str],
 ) -> dict:
     return {
         "component_type": "mcp_server",
-        "runtime_hosts": list(runtime_hosts),
         "declared_by": {"kind": "manifest", "path": source_manifest},
         "component_path": [{"type": "mcp_server", "name": server_name}],
         "install_source": install_source,
@@ -654,7 +684,6 @@ def _make_remote_mcp_ref(
     server_name: str,
     source_manifest: str,
     locator: str,
-    runtime_hosts: list[str],
 ) -> ComponentRef | None:
     """Build a ComponentRef for a URL-bearing (remote) MCP entry per ADR-0020.
 
@@ -669,7 +698,6 @@ def _make_remote_mcp_ref(
         "component_type": "mcp_server",
         "transport": transport,
         "url": url,
-        "runtime_hosts": list(runtime_hosts),
         "declared_by": {"kind": "manifest", "path": source_manifest},
         "component_path": [{"type": "mcp_server", "name": server_name}],
         # Posture rules (plan 014) consume install_source. For remote MCPs
@@ -732,37 +760,48 @@ def _format_install_source(raw_command: object, raw_args: list[str]) -> str:
     """Reconstruct the user-facing install reference for posture-rule input.
 
     For `command: "uvx", args: ["mcp-bar"]` returns `"uvx mcp-bar"`.
-    For non-string commands or empty args, falls back to whatever string
-    we can produce. Never raises.
+    Uses shlex.join so args containing spaces are shell-quoted, allowing
+    resolve_mcp_launch_dir to recover the original tokens via shlex.split.
+    For non-string commands or empty args, falls back gracefully.
     """
     if not isinstance(raw_command, str):
         return ""
     if not raw_args:
         return raw_command
-    return " ".join([raw_command, *raw_args])
+    return shlex.join([raw_command, *raw_args])
 
 
-def parse(path: Path) -> list[ComponentRef]:
+def parse(path: Path, *, strict: bool = False) -> list[ComponentRef]:
     data = json.loads(path.read_text())
     if not isinstance(data, dict):
+        if strict:
+            raise ValueError("MCP manifest must contain an object")
         return []
     # `mcpServers` (Claude Code/Desktop/Cursor) and `servers` (VS Code) are
     # two names for the same shape. Prefer mcpServers when both exist —
     # only relevant if a config file straddles host conventions.
-    if isinstance(data.get("mcpServers"), dict):
+    if "mcpServers" in data:
+        if not isinstance(data["mcpServers"], dict):
+            if strict:
+                raise ValueError("MCP manifest mcpServers must be an object")
+            return []
         return parse_mcp_servers(
             data["mcpServers"],
             source_manifest=str(path),
             locator_prefix="$.mcpServers",
-            runtime_hosts=["claude-code"],
+            strict=strict,
         )
-    if isinstance(data.get("servers"), dict):
-        # `servers` is the VS Code convention; host cannot be inferred here.
+    if "servers" in data:
+        if not isinstance(data["servers"], dict):
+            if strict:
+                raise ValueError("MCP manifest servers must be an object")
+            return []
+        # `servers` is the VS Code convention.
         return parse_mcp_servers(
             data["servers"],
             source_manifest=str(path),
             locator_prefix="$.servers",
-            runtime_hosts=[],
+            strict=strict,
         )
     # Flat shape (no wrapper). Some real Claude Code plugins ship `.mcp.json`
     # as a bare `{server_name: {command, args}}` map without the conventional
@@ -775,8 +814,10 @@ def parse(path: Path) -> list[ComponentRef]:
             data,
             source_manifest=str(path),
             locator_prefix="$",
-            runtime_hosts=[],
+            strict=strict,
         )
+    if strict:
+        raise ValueError("MCP manifest has no recognized server declaration")
     return []
 
 

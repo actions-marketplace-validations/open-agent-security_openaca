@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from tools.component_ref import ComponentRef
+from tools.graph import WarningLog, record_gap
+from tools.marketplace import key as marketplace_key
 from tools.parsers import (
     bun_lock,
     claude_command_agent,
@@ -65,15 +67,17 @@ def parse_install(
     project_root: Optional[Path] = None,
     mode: Mode = "endpoint",
     include_transitive: bool = True,
-) -> tuple[list[ComponentRef], list[str]]:
+) -> tuple[list[ComponentRef], WarningLog]:
     """Read declared+lockfile state and emit one ComponentRef per active plugin.
 
     Returns `(refs, warnings)`. Warnings are surfaced in `-v` output by the
     `openaca scan endpoint` command so users see resolver caveats (multi-scope
-    ambiguity, missing lockfile entries) without aborting the scan.
+    ambiguity, missing lockfile entries) without aborting the scan. `warnings`
+    is a `WarningLog` so a caller counting coverage gaps (`warnings.gaps`) can
+    tell a dropped plugin map apart from an ordinary note.
     """
     refs: list[ComponentRef] = []
-    warnings: list[str] = []
+    warnings: WarningLog = WarningLog()
 
     layers = load_settings(install_root, project_root=project_root)
     effective = layers.merged(mode)
@@ -84,7 +88,11 @@ def parse_install(
     # plugins but with direct MCPs/hooks/skills should still produce
     # inventory.
     plugins_map, lockfile_path, plugin_warnings = _load_plugins_map(install_root)
-    warnings.extend(plugin_warnings)
+    # `absorb`, not `extend`: a malformed/unreadable lockfile means the whole
+    # plugin map is unavailable, which is a component gap, not just a note —
+    # losing that distinction here is what let a dropped plugin map still
+    # report `composition_coverage=complete`.
+    warnings.absorb(plugin_warnings)
 
     enabled_plugins = effective.get("enabledPlugins") or {}
     if isinstance(enabled_plugins, dict) and plugins_map is not None and lockfile_path is not None:
@@ -97,7 +105,10 @@ def parse_install(
             include_transitive=include_transitive,
         )
         refs.extend(plugin_refs)
-        warnings.extend(plugin_walk_warnings)
+        # `absorb`, not `extend` — same reasoning as `_load_plugins_map` above:
+        # an enabled plugin missing from the lockfile is a dropped component,
+        # not just a note, and `extend` alone cannot carry that distinction.
+        warnings.absorb(plugin_walk_warnings)
 
     refs.extend(_walk_direct_components(install_root, project_root, layers, mode))
     return refs, warnings
@@ -105,34 +116,40 @@ def parse_install(
 
 def _load_plugins_map(
     install_root: Path,
-) -> tuple[Optional[dict], Optional[Path], list[str]]:
+) -> tuple[Optional[dict], Optional[Path], WarningLog]:
     """Read and validate `<install_root>/plugins/installed_plugins.json`.
 
     Returns `(plugins_map, lockfile_path, warnings)`. Either both first
     elements are non-None (lockfile parsed cleanly) or both are None.
     The lockfile is optional; a missing file is not a warning.
+
+    `warnings` is a `WarningLog`, not a plain list: every `record_gap` call
+    below means the whole plugin map is unavailable, which callers must be
+    able to tell apart from an ordinary note. A plain list here would make
+    `record_gap` degrade silently, and the caller's `warnings.extend(...)`
+    would then drop the gap distinction a second time even if it didn't.
     """
-    warnings: list[str] = []
+    warnings: WarningLog = WarningLog()
     lockfile_path = install_root / "plugins" / "installed_plugins.json"
     if not lockfile_path.exists():
         return None, None, warnings
     try:
         lockfile = json.loads(lockfile_path.read_text())
     except json.JSONDecodeError as exc:
-        warnings.append(f"installed_plugins.json malformed: {exc}")
+        record_gap(warnings, f"installed_plugins.json malformed: {exc}")
         return None, None, warnings
     except OSError as exc:
-        warnings.append(f"installed_plugins.json unreadable: {exc}")
+        record_gap(warnings, f"installed_plugins.json unreadable: {exc}")
         return None, None, warnings
     except UnicodeDecodeError as exc:
-        warnings.append(f"installed_plugins.json decode error: {exc}")
+        record_gap(warnings, f"installed_plugins.json decode error: {exc}")
         return None, None, warnings
     if not isinstance(lockfile, dict):
-        warnings.append("installed_plugins.json: expected an object at top level")
+        record_gap(warnings, "installed_plugins.json: expected an object at top level")
         return None, None, warnings
     plugins_map = lockfile.get("plugins") or {}
     if not isinstance(plugins_map, dict):
-        warnings.append("installed_plugins.json: 'plugins' value is not an object")
+        record_gap(warnings, "installed_plugins.json: 'plugins' value is not an object")
         return None, None, warnings
     return plugins_map, lockfile_path, warnings
 
@@ -144,21 +161,29 @@ def _walk_active_plugins(
     layers: SettingsLayers,
     mode: Mode,
     include_transitive: bool = True,
-) -> tuple[list[ComponentRef], list[str]]:
+) -> tuple[list[ComponentRef], WarningLog]:
     """Process each enabled plugin: emit self-identity + bundled refs.
 
     Extracted from `parse_install` so the caller can always reach the
     direct-component walk regardless of plugin-resolution outcomes.
+
+    `warnings` is a `WarningLog`, not a plain list, for the same reason
+    `_load_plugins_map`'s is: an enabled plugin missing from the lockfile, or
+    an install entry too malformed to use, is a dropped component — a
+    `record_gap` call below must not degrade to an ordinary note just because
+    this function built a plain list.
     """
     refs: list[ComponentRef] = []
-    warnings: list[str] = []
+    warnings: WarningLog = WarningLog()
 
     for plugin_key, is_enabled in enabled_plugins.items():
         if is_enabled is not True:
             continue
         raw_entries = plugins_map.get(plugin_key)
         if not isinstance(raw_entries, list) or not raw_entries:
-            warnings.append(f"plugin {plugin_key} enabled but missing from installed_plugins.json")
+            record_gap(
+                warnings, f"plugin {plugin_key} enabled but missing from installed_plugins.json"
+            )
             continue
         # Preserve original lockfile-array indices when filtering out malformed
         # (non-dict) entries; source_locator must reference the real slot in
@@ -167,8 +192,10 @@ def _walk_active_plugins(
         entries: list[tuple[int, dict]] = [
             (i, e) for i, e in enumerate(raw_entries) if isinstance(e, dict)
         ]
+        if len(entries) != len(raw_entries):
+            record_gap(warnings, f"plugin {plugin_key}: contains an invalid install entry")
         if not entries:
-            warnings.append(f"plugin {plugin_key}: no valid install entries; skipping")
+            record_gap(warnings, f"plugin {plugin_key}: no valid install entries; skipping")
             continue
 
         scope = _enabling_scope(plugin_key, layers, mode)
@@ -179,14 +206,31 @@ def _walk_active_plugins(
         plugin_name, marketplace = _split_plugin_key(plugin_key)
         version = entry.get("version")
         if version is not None and not isinstance(version, str):
-            warnings.append(
-                f"{plugin_key}: non-string version {version!r} in installed_plugins.json; skipping"
+            record_gap(
+                warnings,
+                f"{plugin_key}: non-string version {version!r} in installed_plugins.json; skipping",
             )
             continue
         # Canonical component_identity is version-less so advisory matching is
         # consistent whether the plugin was discovered in repo mode (settings.json,
         # no version) or endpoint mode (installed_plugins.json, version known).
         component_identity = _plugin_identity(plugin_name, marketplace)
+        try:
+            marketplace_source = _marketplace_source(layers, mode, marketplace)
+        except ValueError as exc:
+            warnings.append(f"plugin {plugin_key}: invalid marketplace source ({exc})")
+            marketplace_source = None
+        extra = {
+            "component_type": "plugin",
+            "declared_by": {"kind": "skill_lock", "path": str(lockfile_path)},
+            "component_path": [{"type": "plugin", "name": plugin_name}],
+            "gitCommitSha": entry.get("gitCommitSha"),
+            "installPath": entry.get("installPath"),
+            "marketplace": marketplace,
+            "scope": entry.get("scope"),
+        }
+        if marketplace_source is not None:
+            extra["marketplace_source"] = marketplace_source
 
         refs.append(
             ComponentRef(
@@ -195,16 +239,7 @@ def _walk_active_plugins(
                 component_identity=component_identity,
                 source_manifest=str(lockfile_path),
                 source_locator=f"$.plugins.{plugin_key}[{index}]",
-                extra={
-                    "component_type": "plugin",
-                    "runtime_hosts": ["claude-code"],
-                    "declared_by": {"kind": "skill_lock", "path": str(lockfile_path)},
-                    "component_path": [{"type": "plugin", "name": plugin_name}],
-                    "gitCommitSha": entry.get("gitCommitSha"),
-                    "installPath": entry.get("installPath"),
-                    "marketplace": marketplace,
-                    "scope": entry.get("scope"),
-                },
+                extra=extra,
             )
         )
 
@@ -218,7 +253,7 @@ def _walk_active_plugins(
                 warnings.append(f"{plugin_key}: {w}")
 
             if include_transitive:
-                tier2_refs = _walk_plugin_implementation_deps(Path(install_path))
+                tier2_refs = _walk_plugin_implementation_deps(Path(install_path), warnings=warnings)
                 refs.extend(tier2_refs)
 
     return refs, warnings
@@ -504,7 +539,9 @@ _RUNTIME_MANIFEST_LOCATORS: dict[str, set[str]] = {
 }
 
 
-def _walk_plugin_implementation_deps(install_path: Path) -> list[ComponentRef]:
+def _walk_plugin_implementation_deps(
+    install_path: Path, *, warnings: list[str] | None = None, strict: bool = False
+) -> list[ComponentRef]:
     """Tier-2 walk: parse every supported lockfile at the installPath, then
     manifest-fall-back for ecosystems not covered by a lockfile.
 
@@ -526,8 +563,10 @@ def _walk_plugin_implementation_deps(install_path: Path) -> list[ComponentRef]:
         if not lockfile.is_file():
             continue
         try:
-            lock_refs = parser(lockfile)  # type: ignore[operator]
-        except Exception:
+            lock_refs = parser(lockfile, strict=strict)  # type: ignore[operator]
+        except Exception as exc:
+            if warnings is not None:
+                record_gap(warnings, f"{lockfile}: failed to parse ({exc})")
             continue
         for r in lock_refs:
             refs.append(replace(r, scope="agent-dependency"))
@@ -540,8 +579,10 @@ def _walk_plugin_implementation_deps(install_path: Path) -> list[ComponentRef]:
         if not manifest.is_file():
             continue
         try:
-            manifest_refs = parser(manifest)  # type: ignore[operator]
-        except Exception:
+            manifest_refs = parser(manifest, strict=strict)  # type: ignore[operator]
+        except Exception as exc:
+            if warnings is not None:
+                record_gap(warnings, f"{manifest}: failed to parse ({exc})")
             continue
         runtime_locators = _RUNTIME_MANIFEST_LOCATORS.get(ecosystem)
         for r in manifest_refs:
@@ -566,7 +607,6 @@ def _with_plugin_context(
         child_name = _component_name_for_child(ref)
         extra = dict(ref.extra)
         extra["component_type"] = child_type
-        extra["runtime_hosts"] = ["claude-code"]
         extra["declared_by"] = {
             "kind": "plugin",
             "name": plugin_name,
@@ -608,6 +648,54 @@ def _plugin_identity(plugin_name: str, marketplace: Optional[str]) -> str:
     if marketplace:
         return f"plugin/{marketplace}/{plugin_name}"
     return f"plugin/{plugin_name}"
+
+
+def _marketplace_source(
+    layers: SettingsLayers, mode: Mode, marketplace: Optional[str]
+) -> Optional[str]:
+    """Return the source value a managed marketplace policy can match.
+
+    The installed-plugin lockfile records only the marketplace's local name.
+    Claude settings retain the source object that supplied that name, so use
+    the merged active settings rather than guessing from a plugin identity.
+    """
+    if marketplace is None:
+        return None
+    settings = layers.merged(mode)
+    marketplaces = settings.get("extraKnownMarketplaces")
+    if marketplaces is None:
+        return None
+    if not isinstance(marketplaces, dict):
+        raise ValueError("marketplace registrations must be an object")
+    entry = marketplaces.get(marketplace)
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        raise ValueError("marketplace registration must be an object")
+    source = entry.get("source")
+    if not isinstance(source, dict):
+        raise ValueError("marketplace registration source must be an object")
+    source_type = source.get("source")
+    if source_type == "github":
+        repo = source.get("repo")
+        if not isinstance(repo, str) or not repo:
+            raise ValueError("GitHub marketplace source must contain a repo")
+        if set(source) != {"source", "repo"}:
+            return None
+        candidate = f"https://github.com/{repo}.git"
+    elif source_type == "git":
+        url = source.get("url")
+        if not isinstance(url, str) or not url:
+            raise ValueError("Git marketplace source must contain a URL")
+        if set(source) != {"source", "url"}:
+            return None
+        candidate = url
+    elif not isinstance(source_type, str) or not source_type:
+        raise ValueError("marketplace registration source must declare a source type")
+    else:
+        return None
+    marketplace_key(candidate)
+    return candidate
 
 
 def _enabling_scope(

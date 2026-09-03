@@ -1,0 +1,409 @@
+# Policy Compiler
+
+Status: proposed
+
+## Goal
+
+Let an administrator describe which agent components may be used and which
+known risks must block them, then turn that policy into a host-managed
+configuration artifact for one endpoint.
+
+The same policy file works locally and with a hosted control plane. OpenACA
+owns the policy schema, validation, scan-backed evaluation, and host compiler.
+It does not own a long-running enforcement service.
+
+The first compiler target is Claude Code. Other hosts may add compilers only
+when OpenACA can produce a precise host-native restriction and verify it.
+A host compiler has one narrow contract: given an evaluated endpoint policy, it
+emits a host artifact, the component decisions behind it, and the limits on
+those decisions. This is a contract, not a compiler plugin framework or a
+commitment to additional hosts.
+
+## Non-goals
+
+The first version does not provide a general rule language, policy scopes,
+per-component approvals, exceptions, expiry, hooks, a daemon, or runtime
+interception. It does not delete or rewrite agent configuration.
+
+## Policy document
+
+A policy document is YAML or JSON. YAML is the convenient form for a local
+file; both encodings represent the same document.
+
+```yaml
+version: 1
+
+admission:
+  mcps:
+    default: blocked
+    allowed:
+      - command: ["npx", "-y", "@modelcontextprotocol/server-filesystem"]
+      - url: "https://mcp.example.com/mcp"
+    blocked:
+      - command: ["uvx", "unsafe-mcp"]
+
+  plugins:
+    default: allowed
+    blocked:
+      - plugin: "unreviewed@third-party"
+      - marketplace: "https://github.com/example/untrusted-marketplace.git"
+
+  skills:
+    default: allowed
+
+risk_gates:
+  vulnerabilities:
+    severity_at_least: critical
+    ids: ["CVE-2026-12345"]
+  posture:
+    rules: ["openaca-posture-insecure-transport"]
+```
+
+`version` is required and starts at `1`.
+
+### Admission
+
+Admission answers: **may this configured component be used?** It has three
+component categories:
+
+| Category | Exact targets | Default |
+|---|---|---|
+| `mcps` | One exact command array or URL | `allowed` or `blocked` |
+| `plugins` | One exact `plugin@marketplace` identifier or canonical marketplace source | `allowed` or `blocked` |
+| `skills` | None in V1 | `allowed` or `blocked` |
+
+Each MCP server and plugin category has an optional `allowed` list, optional
+`blocked` list, and required `default`. A target must appear in at most one
+list. Validation rejects an overlap rather than assigning surprising
+precedence. A component not in either list follows `default`.
+
+A plugin identifier target and a marketplace target can independently match
+the same plugin — for example, an explicit `plugin` entry naming a plugin
+whose marketplace is separately listed under `blocked`. These are different
+target types, so the single-list overlap check above does not catch this
+case. When a plugin's exact identifier and its marketplace source resolve to
+different admission results, block takes precedence: a block on either
+target blocks the plugin. A plugin admission list therefore cannot be used to
+carve an allowed exception out of a blocked marketplace; it can only add
+narrower blocks. This keeps the more specific target from ever loosening the
+broader one, consistent with compilation only adding restrictions.
+
+`skills` deliberately has only `default`. It means skills installed outside a
+plugin; plugin-bundled skills inherit the plugin’s policy. Current hosts do not
+offer a portable, managed way to block or allow individual skills in this
+category; claiming otherwise would make the policy look more precise than it is.
+
+All targets are exact source/configuration values. V1 accepts no component
+identity, BOM reference, digest, glob, regular expression, or display-name
+match. A policy can therefore be written before the component appears in an
+endpoint inventory.
+
+A command target is a non-empty array of literal strings. It matches the full
+command and argument array token by token, in order, with case-sensitive string
+comparison. The compiler does not resolve executable paths, canonicalize
+equivalent flags, or expand environment variables in policy values. The same
+array becomes the host-native restriction, so a policy author can see exactly
+what is being matched. Functionally equivalent invocations are separate targets
+and must be listed separately when they need the same policy result.
+
+A marketplace entry is a plugin admission target, not a fourth component
+category. Allowing a marketplace permits the plugins obtained from that
+marketplace; it does not separately trust selected contents of a plugin. A
+plugin remains the trust boundary for its bundled MCP servers, skills, and
+other contents. This policy does not define marketplace trust for standalone
+MCP servers or skills.
+
+V1 represents a marketplace source as its exact URL without a branch or tag
+selector. A registered Claude marketplace source that includes a `ref` cannot
+be matched by this document shape, so the compiler does not flatten it into a
+broader URL match.
+
+### Risk gates
+
+Risk gates answer: **does a known risk block an otherwise admitted component?**
+They are optional. Every configured risk gate blocks; there are no `warn`,
+`alert`, or `disabled` outcomes. Omitting a gate disables it.
+
+V1 supports these gates:
+
+| Gate | Match |
+|---|---|
+| Vulnerability severity | An advisory at or above `severity_at_least` |
+| Vulnerability ID | An exact CVE, GHSA, or OSV ID in `ids` |
+| Posture | An exact OpenACA posture rule ID in `posture.rules` |
+
+Each configured condition independently blocks. For example, a component with
+one listed advisory blocks even if its severity is below the configured
+threshold.
+
+A configured vulnerability ID matches an advisory's primary ID or any of its
+aliases (for example, a configured CVE ID matches a GHSA-primary record that
+lists the CVE as an alias). The evaluator must compare against the full set of
+identifiers OSV records for the match, not only the ID surfaced as the
+finding's primary advisory ID; comparing the primary ID alone would silently
+fail to block an advisory reached under an alternate identifier.
+
+When a finding is on a component contained by a plugin, the compiler blocks the
+owning plugin. It must not attempt to allow a plugin while blocking one of its
+bundled contents. When a finding is on an MCP server, the compiler blocks that
+exact MCP server. A finding on a skill installed outside a plugin is reported
+as not enforceable unless the selected host can express the category-wide skill
+restriction.
+
+## Compile
+
+```text
+openaca policy validate policy.yaml
+openaca policy compile policy.yaml --target ~/.claude --host claude --output managed-settings.json
+openaca policy compile policy.yaml --target ~/.claude --host claude --project . --output managed-settings.json
+openaca policy compile policy.yaml --target ~/.claude --host claude --dry-run
+openaca policy compile policy.yaml --target ~/.claude --host claude --managed-settings-dir /etc/claude-code --dry-run
+openaca remote policy compile --target ~/.claude --host claude --output /tmp/50-openaca-policy.json
+```
+
+`validate` checks the document only. It exits `0` when valid and `1` when
+invalid, writes diagnostics to stderr, and has no success output.
+
+`compile` always validates, scans the supplied target, obtains the advisory
+data needed by configured risk gates, evaluates the policy, and writes a
+host-specific artifact. There is no separate public `check` command: an
+endpoint scan is the evidence-gathering operation.
+
+`--target` is the endpoint's agent configuration location to scan. It is not
+the system-managed settings location. `--managed-settings-dir` separately
+selects the host directory whose existing managed settings files are inspected
+for generated-key collisions; it defaults to Claude's operating-system-specific
+system directory. An absent directory has no file-based policy to collide with;
+an existing directory or drop-in that cannot be read fails compilation.
+
+`compile` accepts the same `--project` option as `openaca scan endpoint`
+(ADR-0017): project-local skills, MCPs, and plugin manifests are scanned only
+when `--project` is passed. Without it, compilation scopes to user-level
+config only, and a component that exists solely in project-local config is
+absent from both admission and risk-gate evaluation — the report is not a
+complete endpoint policy in that case. As with `scan endpoint`, omitting
+`--project` prints a reminder note rather than failing or defaulting to the
+current directory.
+
+`--dry-run` performs that same validation, scan, advisory lookup, and policy
+evaluation, but writes no artifact. It prints the complete expected policy:
+the rendered host settings, every component decision and its reason, and every
+`not_enforceable` result. It is the preview an administrator uses before
+deploying a policy. A policy-management UI may present the same report from a
+recent scan, but must label it with that scan time; only endpoint compilation
+uses fresh endpoint evidence.
+
+If no risk gates are configured, compilation does not require advisory
+queries. If risk gates are configured and required advisory data cannot be
+obtained or evaluated, compilation fails and does not replace a previous
+artifact. A fresh admission result must not be combined with stale risk data.
+An unidentified or non-queryable component is not evidence that it is clean.
+
+Compilation also fails, without replacing a previous artifact, when a
+generated key already exists in another file at the target (see Claude Code
+target). Writing into a key another file already governs risks silently
+loosening that file's own restriction through the host's merge rules, not just
+overwriting it.
+
+The compiler emits a concise report with the policy result for every discovered
+component and, for matches that cannot be represented by the host, an explicit
+`not_enforceable` result. Successful compilation never implies that every
+matching risk was blocked.
+
+The compiler writes an artifact but does not install it into a protected host
+configuration location. A local administrator or device-management tool owns
+that final atomic write. The artifact and report together are the endpoint's
+**expected policy**: the settings OpenACA intends the host to enforce for that
+endpoint. The logical policy document is an input to this result, not a second
+policy to compare in the user interface.
+
+`openaca remote policy compile` reads the existing remote configuration from
+`openaca remote configure`, fetches the current policy document, and then runs
+the same validation, fresh endpoint scan, risk-gate evaluation, collision
+check, artifact write, and report as `openaca policy compile`. It accepts the
+same endpoint and output options, except that the policy path is replaced by
+the configured remote source. It does not cache the fetched document or install
+the artifact. If the remote is unavailable, returns an invalid document, or has
+no policy document, compilation fails before replacing an existing artifact.
+
+## Claude Code target
+
+The Claude compiler emits an endpoint-specific, system-managed settings
+drop-in, intended for a dedicated file such as
+`managed-settings.d/50-openaca-policy.json`. It must not overwrite an
+organization’s other managed settings. A device-management tool may distribute
+that file, but Claude still treats it as a file-based managed source.
+
+For this target, the compiler can express:
+
+| Policy item | Claude output |
+|---|---|
+| MCP admission | exact managed MCP allow/block settings, with the managed-only lock when default is blocked |
+| Plugin block | managed plugin disablement for an exact `plugin@marketplace` ID |
+| Marketplace admission | prospective managed source restriction for marketplace add, install, update, and refresh |
+| Standalone skill block | `strictPluginOnlyCustomization: ["skills"]` for direct user/project skills |
+
+Claude does not document a managed plugin allowlist that prevents every
+unlisted installed plugin from running. Therefore a plugin policy with
+`default: blocked` and allowed-plugin exceptions is evaluated but reported as
+`not_enforceable` for Claude V1. Marketplace source restrictions are likewise
+prospective controls: they govern marketplace add, install, update, and refresh,
+not a claim that an already-installed plugin is disabled. Exact plugin blocks
+remain enforceable through managed plugin disablement.
+
+When a discovered plugin is blocked because its marketplace is blocked under
+block-precedence (see Admission), the discovery pass emits an exact
+`plugin@marketplace` disablement for that installed plugin, the same
+enforceable mechanism as an explicit plugin block, instead of relying on the
+prospective marketplace restriction alone. The marketplace-level restriction by
+itself governs only plugins the compiler has not discovered; once a plugin
+sourced from that marketplace is discovered, its own exact block is what
+disables it.
+
+The standalone-skill setting names only `skills`, so it does not request the
+same restriction for agents, hooks, or MCP servers. It still does not govern
+skills bundled inside a plugin; those follow the plugin’s admission result.
+
+Claude applies its MCP allowlist to plugin-provided MCP servers as well as
+standalone servers. When `mcps.default` is `blocked`, the compiler therefore
+adds each observed MCP from an admitted plugin to `allowedMcpServers`. If that
+exact command or URL is also globally blocked, Claude cannot preserve both
+results; the compiler leaves the global block in place and reports the
+plugin-admitted MCP as not enforceable.
+
+### Delivery and verification
+
+[Claude accepts managed policy keys](https://code.claude.com/docs/en/managed-settings)
+through remote settings, MDM or OS-level policy, a managed settings file, and
+the Windows HKCU registry. Those are separate sources, not delivery aliases:
+Claude selects the first source that contains a policy key and ignores the
+others for ordinary policy keys. The order is remote settings, MDM or OS-level
+policy, managed settings files, then HKCU. File drop-ins merge with the base
+file and other file drop-ins, but do not merge with a selected remote or MDM
+source. Claude documents a small set of source-exception keys with their own
+cross-source behavior; V1 does not rely on them for policy enforcement.
+
+V1 produces a file-based artifact only. It does not write a macOS configuration
+profile, a Windows registry policy, or a remote Claude policy. An organization
+using MDM to copy the generated file is still using the file-based source.
+
+Risk-gate results can differ between endpoints, so the compiler combines
+admission and risk gates into one complete endpoint artifact. It must not split
+admission policy into a remote source and risk-gate restrictions into a local
+file: a selected remote source would ignore the file. An organization with a
+higher-priority Claude policy may still use OpenACA for scanning and reporting,
+but the compiler reports the generated file as `mismatch` rather than
+claiming native enforcement.
+
+The generated report records the artifact digest, policy document digest, scan
+time, intended file path, component decisions, and each limitation. A policy
+consumer compares that **expected policy** with the host's read-only observed
+state:
+
+| Observed state | Meaning |
+|---|---|
+| `verified` | Claude selected the file-based source, and the merged file-based configuration — the base file plus every drop-in, combined under Claude's documented merge rules — matches the generated artifact for every generated key. |
+| `mismatch` | Claude selected a higher-priority source, dropped a generated setting, or another file drop-in overrode a generated key in the merged file-based configuration. |
+| `not_verified` | OpenACA has no host observation, or cannot resolve the merged file-based value for a generated key; compilation and installation alone are not proof of enforcement. |
+
+Selecting the file-based source is not sufficient on its own: file drop-ins
+merge with each other, so a same-named key from another drop-in can override
+OpenACA's generated value while the file-based source is still selected overall.
+`verified` requires comparing the post-merge value, not the source selection
+alone.
+
+The reverse direction is also possible. Claude merges `managed-settings.json`
+first, then every `managed-settings.d/*.json` file in alphabetical order: a
+scalar key takes the later file's value, and a list key unions across files
+with duplicates removed. A union on an admission allowlist, such as
+`allowedMcpServers`, can only add entries relative to any other drop-in's list
+for that key, never remove them. If another drop-in already narrows that key —
+for example, a stricter hand-written allowlist — merging OpenACA's own
+generated list into it widens the effective allowlist beyond what that other
+drop-in states, even though OpenACA's own policy document only adds
+restrictions relative to itself. Before writing, `compile` reads the target
+host's existing file-based configuration, excluding any prior OpenACA output.
+If a generated key already appears in another file, compilation reports the
+collision and does not write the artifact; it must not merge speculatively
+into a key another file already governs. A compilation that reports a
+collision produces no artifact and therefore has no expected policy to verify.
+An administrator resolves the collision by consolidating the key into one
+file.
+
+For Claude, `/status` reports the selected managed source and `claude doctor`
+reports generated settings that Claude dropped. An observed source alone is not
+a full dump of Claude's effective configuration. A consumer may show a full
+read-only effective policy only when its host adapter can read the selected
+source and apply that source's documented merge rules; otherwise it shows the
+expected policy and the observed status separately.
+
+The exact emitted keys and their verification tests belong with the Claude
+compiler implementation. They must be checked against the current Claude Code
+managed-settings documentation before release.
+
+## Policy evaluation
+
+Compilation happens in two passes.
+
+**Admission pass.** For every explicit `allowed`/`blocked` entry in the policy
+document, and for each category `default`, the compiler emits the
+corresponding host-native restriction directly from the policy document. This
+pass does not depend on endpoint discovery: a blocked MCP command that is not
+yet installed still becomes a host blocklist entry, a blocked marketplace
+still becomes a prospective source restriction, and a `default: blocked`
+category still becomes a managed-only lock, whether or not any matching
+component is currently discovered. This is what lets a policy precede an
+endpoint inventory (see Admission) and lets marketplace restrictions stay
+prospective (see Claude Code target).
+
+When the target host cannot express a given admission entry, the admission
+pass reports `not_enforceable` for that entry instead of inventing an
+unsupported restriction. For example, Claude has no managed plugin allowlist,
+so a plugin policy with `default: blocked` and allowed-plugin exceptions is
+`not_enforceable` for the `default` and for each `allowed` entry, even though
+explicit `blocked` plugin entries remain enforceable through managed plugin
+disablement (see Claude Code target).
+
+**Discovery pass.** For each component the scan discovers, the evaluator
+applies the following order:
+
+1. Resolve its admission category and exact source target, when one exists.
+2. Apply the category’s explicit list or default (from the admission pass).
+3. Evaluate configured risk gates against the fresh scan findings.
+4. If a risk gate matches, change the result to blocked.
+5. Map the result to a host-native target. If no exact target exists, preserve
+   the finding and report it as not enforceable.
+
+A risk gate can only add a restriction to a component the compiler has
+discovered: unlike an explicit admission entry, risk evidence is inherently
+scan-specific. The discovery pass never removes or loosens a restriction the
+admission pass already emitted; it can only add narrower blocks on top of it.
+
+Risk gates only add restrictions. No policy result grants access beyond the
+host’s own configuration. The evaluator uses Agent BOM occurrences and graph
+containment as evidence, but policies never attach to `bom-ref` or
+`openaca:identity`: both are observations that may change with scans or be
+absent. The durable policy target is the source/configuration value the host
+can itself recognize.
+
+The host adapter retains each discovered component’s native configuration
+target alongside its `bom-ref`. A risk finding first identifies an occurrence.
+If that occurrence belongs to a plugin, the owning plugin is always the target;
+plugin containment takes precedence over a child MCP command or URL. Otherwise
+the compiler uses the occurrence’s observed command, URL, plugin identifier, or
+marketplace source. If any step lacks an exact target, the result is
+`not_enforceable`; the compiler must not guess from identity, name, or a
+normalized equivalent. A plugin block suppresses all generated child-level
+allow output for that plugin, even if an individual child also appears in an
+admission allowlist.
+
+## Deferred
+
+- Per-user, repository, environment, or group policies.
+- Individual standalone-skill rules.
+- Content digests, signatures, globs, regular expressions, and arbitrary
+  component selectors.
+- Approvals, temporary exceptions, and expiry.
+- Hooks and invocation-time policy decisions.
+- Automatic installation of generated settings.
+- Host compilers beyond Claude Code.

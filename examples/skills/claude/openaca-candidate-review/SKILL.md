@@ -15,6 +15,13 @@ LLM provider path.
 - `/openaca-candidate-review candidates/` — every candidate whose
   `_candidate.review_status` is `needs_review`
 
+Directory mode selects **direct children of `candidates/` only** —
+never files under `candidates/ready_for_review/` or
+`candidates/rejected/`. Files moved to `ready_for_review/` keep
+`review_status: needs_review` (this skill forbids editing
+`_candidate`), so a recursive selection would re-edit the stable
+external-review queue.
+
 For directory mode, if there are more than 20 candidates to review,
 stop and ask the user to split into smaller batches; quality
 degrades past ~20 records per session due to context budget.
@@ -55,11 +62,15 @@ degrades past ~20 records per session due to context budget.
      tool.
 5. **Validate.** After all edits, run:
    ```
-   uv run openaca lint candidates/
+   for f in <list of candidate files edited in this batch>; do
+     uv run openaca lint "$f"
+   done
    ```
    If validation fails, read the error message, correct the
    relevant candidate, and re-run validation. Do not move on with
-   unresolved validation errors.
+   unresolved validation errors. Do not lint the whole `candidates/`
+   tree from this skill: rejected candidates are intentionally not
+   schema-valid review targets.
 6. **Internal audit pass (before user review).** Dispatch three
    parallel subagents (single tool-call block, type
    `general-purpose`, read-only) that each audit the batch for one
@@ -76,11 +87,20 @@ degrades past ~20 records per session due to context budget.
      for malicious MCP servers and malicious tool plugins — do
      not flag these for downgrade. Flag for downgrade to
      `AML.T0010.001` (AI Software, general) and removal of
-     `AML.T0104` (Publish Poisoned AI Agent Tool) only when the
+     `AML.T0104` (Publish Poisoned AI Agent Tool) when the
      OSV record describes a general AI library, LLM framework,
      or developer tooling (CLI / inspector / SDK / lib /
      scaffolder / `*-dev-*`) with no server or agent-tool
      evidence.
+
+     Independently of that downgrade check, for every batch record
+     that carries `AML.T0104`, confirm the OSV evidence describes the
+     adversary *publishing* the poisoned tool into a registry,
+     repository, catalog, or hosted remote-tool directory
+     (`docs/frameworks/mitre-atlas.md` T0104 rule). Compromise of an
+     already-published, already-connected endpoint is not
+     publication — flag `AML.T0104` for removal in that case even
+     when `AML.T0010.005` is correct and stays.
    - **Audit 2 — `AML.T0074` (Masquerading) missing/over-applied.**
      For every batch record, check the package name for typosquat
      fingerprints: exact upstream leaf under a non-canonical scope
@@ -102,8 +122,8 @@ degrades past ~20 records per session due to context budget.
      code for removal.
 
    Apply the audit findings as another bulk edit pass, then re-run
-   `uv run openaca lint candidates/` to confirm structural validity
-   after revisions.
+   lint on the edited batch files to confirm structural validity after
+   revisions.
 7. **Move approved candidates to `candidates/ready_for_review/`.**
    After annotation + lint + audit are clean, `mv` each candidate
    from `candidates/<id>.yaml` to `candidates/ready_for_review/<id>.yaml`.
@@ -121,7 +141,12 @@ degrades past ~20 records per session due to context budget.
    ```bash
    mkdir -p candidates/ready_for_review
    for f in <list of approved candidate filenames>; do
-     mv "candidates/${f}" "candidates/ready_for_review/${f}"
+     dest="candidates/ready_for_review/${f}"
+     if [ -e "$dest" ]; then
+       echo "STOP: $dest already exists - compare before overwriting"
+       exit 1
+     fi
+     mv "candidates/${f}" "$dest"
    done
    ```
 

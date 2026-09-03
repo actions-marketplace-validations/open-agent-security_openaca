@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from tools.active_in import active_in
+from tools.capability_extract import _allowed_tools, _executable_tool_base
 from tools.component_ref import ComponentRef, canonical_component_identity
 from tools.posture.finding import PostureFinding, Standards
 
@@ -25,18 +26,22 @@ EXECUTABLE_TOOLS = {"bash", "shell"}
 _STANDARDS = Standards(owasp_agentic_top10=["asi03"])
 
 
-def check_skill_executable_tools(refs: list[ComponentRef]) -> list[PostureFinding]:
+def check_skill_executable_tools(
+    refs: list[ComponentRef], *, agent_kind: str | None = None
+) -> list[PostureFinding]:
     findings: list[PostureFinding] = []
     for ref in refs:
         if (ref.extra or {}).get("component_type") != "skill":
             continue
-        finding = _allowed_executable_tool_finding(ref)
+        finding = _allowed_executable_tool_finding(ref, agent_kind=agent_kind)
         if finding is not None:
             findings.append(finding)
     return findings
 
 
-def _allowed_executable_tool_finding(ref: ComponentRef) -> PostureFinding | None:
+def _allowed_executable_tool_finding(
+    ref: ComponentRef, *, agent_kind: str | None = None
+) -> PostureFinding | None:
     frontmatter = _read_frontmatter(Path(ref.source_manifest))
     allowed_tools = _allowed_tools(frontmatter)
     executable = sorted(
@@ -44,18 +49,21 @@ def _allowed_executable_tool_finding(ref: ComponentRef) -> PostureFinding | None
     )
     if not executable:
         return None
-    identity = canonical_component_identity(ref) or ref.component_identity or ref.name or "skill"
+    identity = canonical_component_identity(ref)
+    name = ref.name or identity or "skill"
+    component: dict[str, Any] = {
+        "name": name,
+        "type": "skill",
+    }
+    if identity is not None:
+        component["identity"] = identity
     return PostureFinding(
         rule_id=RULE_ID,
         title=TITLE,
         severity=SEVERITY,
         confidence=CONFIDENCE,
-        component={
-            "identity": identity,
-            "name": ref.name or identity,
-            "type": "skill",
-        },
-        active_in=_active_in_for(ref),
+        component=component,
+        active_in=active_in(ref, agent_kind=agent_kind),
         declared_by=(ref.extra or {}).get("declared_by")
         if isinstance((ref.extra or {}).get("declared_by"), dict)
         else {"kind": "manifest", "path": ref.source_manifest},
@@ -63,11 +71,13 @@ def _allowed_executable_tool_finding(ref: ComponentRef) -> PostureFinding | None
         standards=_STANDARDS,
         remediation=REMEDIATION,
         evidence={"allowed_tools": executable},
+        bom_ref=_bom_ref_for(ref),
     )
 
 
-def _executable_tool_base(tool: str) -> str:
-    return tool.split("(", 1)[0].strip()
+def _bom_ref_for(ref: ComponentRef) -> str | None:
+    value = (ref.extra or {}).get("bom_ref")
+    return value if isinstance(value, str) and value else None
 
 
 def _read_frontmatter(path: Path) -> dict[str, Any]:
@@ -87,22 +97,6 @@ def _read_frontmatter(path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def _allowed_tools(frontmatter: dict[str, Any]) -> set[str]:
-    raw = frontmatter.get("allowed-tools")
-    if isinstance(raw, str):
-        return set(re.findall(r"[^\s,(]+(?:\([^)]*\))?", raw))
-    if isinstance(raw, list):
-        return {item for item in raw if isinstance(item, str) and item}
-    return set()
-
-
-def _active_in_for(ref: ComponentRef) -> list[str]:
-    runtime_hosts = (ref.extra or {}).get("runtime_hosts")
-    if isinstance(runtime_hosts, list):
-        return [h for h in runtime_hosts if isinstance(h, str)]
-    return []
-
-
 def _component_path(ref: ComponentRef) -> list[dict[str, str]]:
     raw = (ref.extra or {}).get("component_path")
     if isinstance(raw, list):
@@ -113,5 +107,5 @@ def _component_path(ref: ComponentRef) -> list[dict[str, str]]:
             and item.get("type") is not None
             and item.get("name") is not None
         ]
-    identity = canonical_component_identity(ref) or ref.component_identity
-    return [{"type": "skill", "name": identity}] if identity else []
+    name = ref.name or canonical_component_identity(ref)
+    return [{"type": "skill", "name": name}] if name else []

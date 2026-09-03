@@ -14,10 +14,17 @@ from typing import Any, Mapping
 import click
 import httpx
 
+from tools.agent_kinds import (
+    AgentInstance,
+    DiscoveryContext,
+    build_agent_graph,
+    discover_agents,
+    kind_for,
+    resolve_coverage,
+)
 from tools.bom import build_agent_bom
 from tools.component_ref import ComponentRef, safe_pinned_mcp_install_source
-from tools.graph import Graph
-from tools.graph_build import build_graph
+from tools.graph import Graph, WarningLog
 from tools.identity import is_mcp_package_launch_install_source, safe_unpinned_mcp_install_source
 from tools.observations import (
     ObservationFinding,
@@ -25,13 +32,15 @@ from tools.observations import (
     collect_skill_observations,
     collect_skillspector_findings,
 )
-from tools.posture import (
-    PostureFinding,
-    collect_endpoint_mcp_manifests,
-    collect_endpoint_settings_manifests,
-    run_posture_rules,
+from tools.posture import PostureFinding, no_manifests, run_posture_rules
+from tools.posture.rules import command_policy_allow, project_trust
+from tools.remote.client import (
+    BomUploadResult,
+    RemoteAuthError,
+    RemoteClient,
+    RemoteClientError,
+    RemoteServerError,
 )
-from tools.remote.client import BomUploadResult, RemoteClient, RemoteClientError, RemoteServerError
 from tools.remote.config import (
     RemoteConfig,
     get_config_path,
@@ -41,15 +50,51 @@ from tools.remote.config import (
 from tools.remote.upload_contract import (
     RemoteUploadContractError,
     enforce_remote_upload_contract,
+    strip_credential_tokens,
 )
+from tools.scan import _component_gap_count, _count_active_plugins
 
 JsonObject = dict[str, Any]
 TARGET_LOCATOR_ENDPOINT = "endpoint:user-scope"
+# A dry run precedes registration, so there may be no asset id yet. Say so
+# explicitly rather than omitting the key or inventing a plausible id: the
+# payload is being shown to a human deciding whether it is safe to send.
+DRY_RUN_UNREGISTERED_ASSET_ID = "(unregistered)"
 _AGENT_SCOPES = frozenset({"agent-component", "agent-dependency"})
+
+# Rules that run locally but are held back from the upload payload.
+#
+# Both describe an APPROVAL rather than a component — a shell-command prefix
+# Codex may run unattended, a directory whose contents it trusts — so neither
+# has a `bom_ref` to attach a finding to. Every rule before them named
+# something the scan already inventories, which is why nothing had to decide
+# this until Codex shipped.
+#
+# The hosted side cannot yet store them. Its findings table takes one
+# non-component finding per (bom, rule): uniqueness is
+# `(bom_id, evidence_record_id, scope)` and an evidence record is one per rule
+# by design, so 13 approved prefixes would collapse into a single row. The
+# per-instance axis has to be org-scoped — its ADR-0004 forbids putting a
+# subject on the global evidence row — and today the only such axis is
+# `bom_component_id`. Sending them as-is is worse than holding them: a
+# component-scoped finding with no `component_bom_ref` is rejected at the
+# request level, so ONE malformed finding costs the whole agent's inventory.
+#
+# Held back, not deleted. `openaca scan` still reports every one of them, and
+# policy risk gates still key on their rule ids — this is the upload boundary
+# only. Delete this set once the hosted side can model an approval:
+# open-agent-security/openaca-fleet#72.
+_UPLOAD_DEFERRED_RULES = frozenset(
+    {
+        command_policy_allow.RULE_ID,
+        project_trust.RULE_ID,
+    }
+)
 
 
 @dataclass(frozen=True)
 class EndpointCollection:
+    agent: AgentInstance
     bom: JsonObject
     posture_findings: list[JsonObject]
     observations: list[JsonObject]
@@ -66,56 +111,139 @@ def get_pending_dir() -> Path:
     return Path.home() / ".local" / "state" / "openaca"
 
 
-def _collect_endpoint_components(
-    config_dir: Path, project: Path | None
-) -> tuple[Graph, list[ComponentRef]]:
-    """Build the endpoint composition graph and return agent-scope refs.
+def _agent_refs(agent: AgentInstance, warnings: list[str]) -> tuple[Graph, list[ComponentRef]]:
+    """Build the agent's composition graph and return its agent-scope refs.
+
+    `warnings` is populated in place by `build_agent_graph` (malformed or
+    unreadable manifests, invalid install entries) — the same signal the scan
+    path feeds into `resolve_coverage(..., evidence_gaps=len(warnings))` so a
+    partially-composed agent is not uploaded as `complete`.
 
     Isolated as a helper so tests can monkeypatch this single boundary
     rather than every graph-build internal.
     """
-    graph = build_graph(config_dir, mode="endpoint", project_root=project)
+    graph = build_agent_graph(agent, warnings=warnings)
     all_refs = [
-        replace(node.ref, scope=graph.scope_of(node))
+        replace(
+            node.ref,
+            scope=graph.scope_of(node),
+            extra={**(node.ref.extra or {}), "bom_ref": node.key},
+        )
         for node in graph.nodes.values()
         if node.ref is not None
     ]
     return graph, [r for r in all_refs if r.scope in _AGENT_SCOPES]
 
 
-def build_endpoint_collection(
-    config_dir: Path,
-    project: Path | None,
+def build_endpoint_collections(
     *,
+    config_dir: Path | None = None,
+    kind_id: str | None = None,
+    project: Path | None,
     external_scanners: tuple[str, ...] = (),
+) -> list[EndpointCollection]:
+    agents = discover_agents(
+        DiscoveryContext(
+            source="installed", config_dir=config_dir, project_root=project, kind_id=kind_id
+        )
+    )
+    return [_build_agent_collection(agent, external_scanners=external_scanners) for agent in agents]
+
+
+def _agent_extra_posture_manifests(
+    agent: AgentInstance, refs: list[ComponentRef]
+) -> dict[str, list[tuple[Path, dict]]]:
+    """Rule-id-keyed manifests for posture surfaces that declare no components.
+
+    Empty for every kind that declares none, which is every kind but Codex.
+    """
+    collectors = kind_for(agent.kind_id).extra_installed_posture_collectors or {}
+    return {
+        rule_id: collector(agent.config_root, agent.project_root, refs)
+        for rule_id, collector in collectors.items()
+    }
+
+
+def _agent_posture_manifests(
+    agent: AgentInstance, refs: list[ComponentRef]
+) -> tuple[list[tuple[Path, dict]], list[tuple[Path, dict]]]:
+    """Read the kind's own installed posture surface, not a Claude-Code-shaped
+    collector called unconditionally for every kind.
+
+    Isolated as a helper for the same reason as `_agent_refs`: tests
+    monkeypatch this single boundary.
+    """
+    mcp_collector, settings_collector = kind_for(agent.kind_id).installed_posture_collectors or (
+        no_manifests,
+        no_manifests,
+    )
+    return (
+        mcp_collector(agent.config_root, agent.project_root, refs),
+        # For Cursor, `settings_collector` is `collect_cursor_endpoint_permissions_manifests`,
+        # which accepts `agent.config_root` but resolves via
+        # CURSOR_CONFIG_DIR/XDG_CONFIG_HOME/home instead — `permissions.json` is
+        # the one Cursor surface those variables relocate, so `--config-dir`
+        # does not relocate it here either. Not a bug to fix at this call site.
+        settings_collector(agent.config_root, agent.project_root),
+    )
+
+
+def _build_agent_collection(
+    agent: AgentInstance,
+    *,
+    external_scanners: tuple[str, ...],
 ) -> EndpointCollection:
-    graph, refs = _collect_endpoint_components(config_dir, project)
+    warnings: WarningLog = WarningLog()
+    graph, refs = _agent_refs(agent, warnings)
     bom = _prepare_remote_bom(
         build_agent_bom(
             refs,
-            target_type="endpoint",
-            target=TARGET_LOCATOR_ENDPOINT,
-            source_unit_count=sum(1 for ref in refs if _is_plugin_ref(ref)),
+            # Not the scan path's `str(agent.config_root)`: that is an absolute
+            # path, correct locally under ADR-0003 and a redaction-contract
+            # violation across the upload boundary. The upload names no place.
+            target=None,
+            source_unit_count=_count_active_plugins(refs),
             source_unit_label="active plugin",
             graph=graph,
+            agent_kind=agent.kind_id,
+            agent_id=agent.agent_id,
+            agent_name=agent.display_name,
+            composition_source=agent.source,
+            composition_coverage=resolve_coverage(
+                agent.coverage_baseline, evidence_gaps=_component_gap_count(warnings)
+            ),
         ).to_cyclonedx()
     )
-    mcp_manifests = collect_endpoint_mcp_manifests(config_dir, project, refs)
-    settings_manifests = collect_endpoint_settings_manifests(config_dir, project)
+    mcp_manifests, settings_manifests = _agent_posture_manifests(agent, refs)
+    extra_manifests = _agent_extra_posture_manifests(agent, refs)
     posture_findings = [
-        _posture_finding_to_payload(finding)
-        for finding in run_posture_rules(refs, mcp_manifests, settings_manifests)
+        _posture_finding_to_payload(f)
+        for f in run_posture_rules(
+            refs,
+            mcp_manifests,
+            settings_manifests,
+            allowed_rules=kind_for(agent.kind_id).posture_rules,
+            extra_manifests=extra_manifests,
+            agent_kind=agent.kind_id,
+            agent_id=agent.agent_id,
+        )
+        if f.rule_id not in _UPLOAD_DEFERRED_RULES
     ]
-    observations, scanner_posture_findings = _collect_scanner_findings(
+    observations, scanner_posture = _collect_scanner_findings(
         refs, external_scanners=external_scanners
     )
     posture_findings.extend(
-        _posture_finding_to_payload(finding) for finding in scanner_posture_findings
+        _posture_finding_to_payload(replace(f, agent_kind=agent.kind_id, agent_id=agent.agent_id))
+        for f in scanner_posture
     )
     return EndpointCollection(
+        agent=agent,
         bom=bom,
         posture_findings=posture_findings,
-        observations=[_observation_to_payload(finding) for finding in observations],
+        observations=[
+            _observation_to_payload(replace(o, agent_kind=agent.kind_id, agent_id=agent.agent_id))
+            for o in observations
+        ],
         component_count=len(bom.get("components") or []),
     )
 
@@ -141,12 +269,13 @@ def _collect_scanner_findings(
 
 def collect_endpoint(
     *,
-    config_dir: Path,
+    config_dir: Path | None = None,
+    kind_id: str | None = None,
     project: Path | None,
     quiet: bool = False,
     allow_offline_cache: bool = False,
     external_scanners: tuple[str, ...] = (),
-) -> BomUploadResult:
+) -> list[BomUploadResult]:
     config_path = get_config_path()
     config = load_remote_config(config_path)
     if config.token is None:
@@ -156,14 +285,11 @@ def collect_endpoint(
     if config.asset_id is not None:
         _replay_pending_uploads(client, config.asset_id)
 
-    if external_scanners:
-        collection = build_endpoint_collection(
-            config_dir=config_dir,
-            project=project,
-            external_scanners=external_scanners,
-        )
-    else:
-        collection = build_endpoint_collection(config_dir=config_dir, project=project)
+    collections = build_endpoint_collections(
+        config_dir=config_dir, kind_id=kind_id, project=project, external_scanners=external_scanners
+    )
+    if not collections:
+        click.echo("no installed agent found", err=True)
     asset_id = config.asset_id
     if asset_id is None:
         try:
@@ -177,6 +303,72 @@ def collect_endpoint(
         config = RemoteConfig(api_url=config.api_url, token=config.token, asset_id=asset_id)
         save_remote_config(config, config_path)
 
+    results: list[BomUploadResult] = []
+    cached_failed_agents: list[str] = []
+    rejected_failed_agents: list[str] = []
+    for collection in collections:
+        assert collection.agent.config_root is not None
+        payload = _prepare_upload_payload(
+            asset_id=asset_id,
+            collection=collection,
+            # Each collection's own root, not the CLI's outer config_dir: once
+            # default discovery (no --kind/--config-dir) returns more than one
+            # kind, that outer value can be at most one kind's root, and
+            # redacting the other kind's paths against it would miss both the
+            # config_dir and project branches below and fall back to a bare
+            # basename — leaking that kind's absolute paths into the upload.
+            config_dir=collection.agent.config_root,
+            project=project,
+        )
+        try:
+            results.append(client.upload_bom(payload))
+        except RemoteAuthError as exc:
+            # One token authenticates every upload in this loop, so a rejected
+            # token rejects every remaining agent too. Continuing would only
+            # spend requests to relearn the same fact.
+            raise CollectError(str(exc)) from exc
+        except (RemoteServerError, httpx.TransportError):
+            path = _write_pending_payload(payload)
+            cached_failed_agents.append(collection.agent.bom_ref)
+            if not quiet:
+                click.echo(
+                    f"saved to {path}; upload failed for {collection.agent.bom_ref} (network)",
+                    err=True,
+                )
+        except RemoteClientError as exc:
+            # Rejects this agent's document, not the connection or the token.
+            # Not cached: retrying an invalid payload unchanged is rejected again.
+            rejected_failed_agents.append(f"{collection.agent.bom_ref} ({exc})")
+            if not quiet:
+                click.echo(f"upload rejected for {collection.agent.bom_ref}: {exc}", err=True)
+    if rejected_failed_agents or (cached_failed_agents and not (quiet or allow_offline_cache)):
+        messages = []
+        if rejected_failed_agents:
+            messages.append(f"upload rejected for: {'; '.join(rejected_failed_agents)}")
+        if cached_failed_agents:
+            messages.append(
+                f"upload failed for: {', '.join(cached_failed_agents)} (network); cached for retry"
+            )
+        raise CollectError(
+            "; ".join(messages),
+            exit_code=1 if rejected_failed_agents else 2,
+        )
+    return results
+
+
+def _prepare_upload_payload(
+    *,
+    asset_id: str,
+    collection: EndpointCollection,
+    config_dir: Path,
+    project: Path | None,
+) -> JsonObject:
+    """Build, redact, hash, and validate one upload payload.
+
+    Shared with the dry-run path so a preview is the wire payload itself
+    rather than a reconstruction of it — a preview assembled separately
+    would drift from what is sent, which is the one thing it must not do.
+    """
     payload = _upload_payload(
         asset_id=asset_id,
         source="endpoint",
@@ -203,16 +395,38 @@ def collect_endpoint(
     # uploads because the redaction is deterministic.
     payload["content_hash"] = _content_hash(payload["bom"])
     enforce_remote_upload_contract(payload)
-    try:
-        return client.upload_bom(payload)
-    except (RemoteServerError, httpx.TransportError) as exc:
-        path = _write_pending_payload(payload)
-        exit_code = 0 if quiet or allow_offline_cache else 2
-        raise CollectError(
-            f"saved to {path}; upload failed (network)", exit_code=exit_code
-        ) from exc
-    except RemoteClientError as exc:
-        raise CollectError(str(exc)) from exc
+    return payload
+
+
+def build_endpoint_dry_run_payloads(
+    *,
+    config_dir: Path | None = None,
+    kind_id: str | None = None,
+    project: Path | None,
+    external_scanners: tuple[str, ...] = (),
+) -> list[JsonObject]:
+    """Build the upload payloads a sync would send, without sending them."""
+    config = load_remote_config(get_config_path())
+    collections = build_endpoint_collections(
+        config_dir=config_dir,
+        kind_id=kind_id,
+        project=project,
+        external_scanners=external_scanners,
+    )
+    payloads = []
+    for collection in collections:
+        assert collection.agent.config_root is not None
+        payloads.append(
+            _prepare_upload_payload(
+                asset_id=config.asset_id or DRY_RUN_UNREGISTERED_ASSET_ID,
+                collection=collection,
+                # Each collection's own root — see the identical note in
+                # `collect_endpoint`.
+                config_dir=collection.agent.config_root,
+                project=project,
+            )
+        )
+    return payloads
 
 
 # Unix absolute path segment embedded within a larger string (e.g. inside Bash filter syntax).
@@ -483,7 +697,7 @@ def _redact_source_path(path: str, *, config_dir: Path, project: Path | None) ->
 
     Shared by the bom-ref path-portion redaction and the `openaca:source_manifest`
     property redaction so they stay byte-identical: graph consumers map findings
-    back to nodes by `ref_occurrence_key` (source_manifest + locator + identity),
+    back to nodes by `ref_occurrence_key` (manifest, locator, and source/display facts),
     NOT the bom-ref, so a redacted `source_manifest` that collapsed two out-of-root
     same-basename manifests to `package.json` would make their occurrence keys
     collide and misattribute findings. Non-absolute paths pass through unchanged."""
@@ -496,7 +710,9 @@ def _redact_source_path(path: str, *, config_dir: Path, project: Path | None) ->
     return redacted
 
 
-def _redact_bom_refs_in_bom(bom: JsonObject, *, config_dir: Path, project: Path | None) -> None:
+def _redact_bom_refs_in_bom(
+    bom: JsonObject, *, config_dir: Path, project: Path | None
+) -> dict[str, str]:
     """In-place redaction of absolute-path bom-refs across the CycloneDX BOM.
 
     Graph-backed BOMs use node occurrence keys as bom-refs; when the path
@@ -527,7 +743,7 @@ def _redact_bom_refs_in_bom(bom: JsonObject, *, config_dir: Path, project: Path 
                 ref_map[old] = new
 
     if not ref_map:
-        return
+        return {}
 
     if isinstance(metadata, dict):
         mc = metadata.get("component")
@@ -554,6 +770,35 @@ def _redact_bom_refs_in_bom(bom: JsonObject, *, config_dir: Path, project: Path 
             dependency["dependsOn"] = [
                 ref_map.get(item, item) if isinstance(item, str) else item for item in depends_on
             ]
+    return ref_map
+
+
+def _redact_property_list(
+    properties: object,
+    *,
+    config_dir: Path,
+    project: Path | None,
+) -> None:
+    if not isinstance(properties, list):
+        return
+    for prop in properties:
+        if not isinstance(prop, dict):
+            continue
+        prop_name = prop.get("name")
+        if not isinstance(prop_name, str) or not prop_name.startswith("openaca:"):
+            continue
+        value = prop.get("value")
+        if not isinstance(value, str):
+            continue
+        # openaca:source_manifest feeds the graph occurrence key, so redact
+        # it identically to the bom-ref path portion (relativize + out-of-root
+        # digest) — keeping two out-of-root same-basename manifests distinct.
+        if prop_name == "openaca:source_manifest":
+            prop["value"] = _redact_source_path(value, config_dir=config_dir, project=project)
+        else:
+            prop["value"] = _redact_property_value_for_remote(
+                value, config_dir=config_dir, project=project
+            )
 
 
 def _redact_payload_for_remote(
@@ -578,43 +823,69 @@ def _redact_payload_for_remote(
     those absolute paths appear in bom-ref, dependencies[].ref, and dependsOn[].
     """
     bom = payload.get("bom")
+    ref_map: dict[str, str] = {}
     if isinstance(bom, dict):
-        _redact_bom_refs_in_bom(bom, config_dir=config_dir, project=project)
+        ref_map = _redact_bom_refs_in_bom(bom, config_dir=config_dir, project=project)
+        metadata = bom.get("metadata")
+        if isinstance(metadata, dict):
+            _redact_property_list(
+                metadata.get("properties"), config_dir=config_dir, project=project
+            )
+            metadata_component = metadata.get("component")
+            if isinstance(metadata_component, dict):
+                _redact_property_list(
+                    metadata_component.get("properties"), config_dir=config_dir, project=project
+                )
+                # The agent's display label, not an `openaca:*` property — the
+                # prefix filter cannot reach it, and `display_name` is an
+                # unconstrained str (ADR-0051).
+                name = metadata_component.get("name")
+                if isinstance(name, str):
+                    metadata_component["name"] = _redact_property_value_for_remote(
+                        name, config_dir=config_dir, project=project
+                    )
         for component in bom.get("components", []) or []:
             if not isinstance(component, dict):
                 continue
-            for prop in component.get("properties", []) or []:
-                if not isinstance(prop, dict):
-                    continue
-                prop_name = prop.get("name")
-                if not isinstance(prop_name, str) or not prop_name.startswith("openaca:"):
-                    continue
-                value = prop.get("value")
-                if not isinstance(value, str):
-                    continue
-                # openaca:source_manifest feeds the graph occurrence key, so redact
-                # it identically to the bom-ref path portion (relativize + out-of-root
-                # digest) — keeping two out-of-root same-basename manifests distinct.
-                if prop_name == "openaca:source_manifest":
-                    prop["value"] = _redact_source_path(
-                        value, config_dir=config_dir, project=project
-                    )
-                else:
-                    prop["value"] = _redact_property_value_for_remote(
-                        value, config_dir=config_dir, project=project
-                    )
+            _redact_property_list(
+                component.get("properties"), config_dir=config_dir, project=project
+            )
 
     for finding in payload.get("posture_findings", []) or []:
         if not isinstance(finding, dict):
             continue
+        component_bom_ref = finding.get("component_bom_ref")
+        if isinstance(component_bom_ref, str) and component_bom_ref in ref_map:
+            finding["component_bom_ref"] = ref_map[component_bom_ref]
         evidence = finding.get("evidence")
         if not isinstance(evidence, dict):
             continue
         for key, value in list(evidence.items()):
             if isinstance(value, str):
-                evidence[key] = _redact_property_value_for_remote(
-                    value, config_dir=config_dir, project=project
-                )
+                if key in ("project_path", "command_prefix"):
+                    # Neither `project_trust`'s `project_path` nor
+                    # `command_policy_allow`'s `command_prefix` has a
+                    # `component_bom_ref` to fall back on (neither a trust
+                    # record nor a command-policy rule is a BOM component),
+                    # so each is the ONLY field distinguishing one finding
+                    # from another sharing the same manifest_path. A
+                    # `command_prefix` whose first pattern token is an
+                    # absolute path (e.g. `/usr/bin/foo`) IS an absolute
+                    # path by `_is_absolute_path`'s definition, so the
+                    # generic redactor below collapses two out-of-root
+                    # prefixes sharing a basename (`/usr/bin/foo` and
+                    # `/opt/bin/foo`) to the same bare basename, same as it
+                    # did for project_path before that was fixed.
+                    # `_redact_source_path` appends a digest for exactly
+                    # that out-of-root case, same as it already does for
+                    # bom-ref/source_manifest paths.
+                    evidence[key] = _redact_source_path(
+                        value, config_dir=config_dir, project=project
+                    )
+                else:
+                    evidence[key] = _redact_property_value_for_remote(
+                        value, config_dir=config_dir, project=project
+                    )
             elif isinstance(value, list):
                 evidence[key] = [
                     _redact_property_value_for_remote(item, config_dir=config_dir, project=project)
@@ -626,6 +897,17 @@ def _redact_payload_for_remote(
     for finding in payload.get("observations", []) or []:
         if not isinstance(finding, dict):
             continue
+        component_bom_ref = finding.get("component_bom_ref")
+        if isinstance(component_bom_ref, str) and component_bom_ref in ref_map:
+            finding["component_bom_ref"] = ref_map[component_bom_ref]
+        subject_coordinate = finding.get("subject_coordinate")
+        if isinstance(subject_coordinate, str):
+            # Scanners without a stable artifact coordinate (e.g. a local skill
+            # SkillSpector scans by path) fall back to a raw filesystem path here;
+            # redact it identically to evidence/declared_by paths.
+            finding["subject_coordinate"] = _redact_property_value_for_remote(
+                subject_coordinate, config_dir=config_dir, project=project
+            )
         for key in ("evidence", "declared_by"):
             value = finding.get(key)
             if not isinstance(value, dict):
@@ -725,7 +1007,7 @@ def _asset_registration_payload() -> JsonObject:
 
 
 def _posture_finding_to_payload(finding: PostureFinding) -> JsonObject:
-    return {
+    payload: JsonObject = {
         "source": finding.source,
         "source_version": finding.source_version,
         "finding_id": _source_finding_id(finding.source, finding.rule_id),
@@ -733,24 +1015,25 @@ def _posture_finding_to_payload(finding: PostureFinding) -> JsonObject:
         "severity": finding.severity.upper(),
         "confidence": finding.confidence,
         "scope": _posture_scope(finding),
-        "component_identity": _posture_component_identity(finding),
         "summary": finding.title,
         "fix": finding.remediation,
         "evidence": _posture_evidence(finding),
         "taxonomies": _finding_taxonomies(finding.evidence),
         "source_specific": _source_specific(finding.source, finding.rule_id, finding.evidence),
     }
+    if finding.bom_ref is not None:
+        payload["component_bom_ref"] = finding.bom_ref
+    return payload
 
 
 def _observation_to_payload(finding: ObservationFinding) -> JsonObject:
-    return {
+    payload: JsonObject = {
         "source": finding.source,
         "source_version": finding.source_version,
         "finding_id": _source_finding_id(finding.source, finding.observation_id),
         "finding_version": "1",
         "severity": finding.severity.upper(),
         "confidence": finding.confidence,
-        "component_identity": _observation_component_identity(finding),
         "subject_coordinate": finding.subject_coordinate,
         "summary": finding.title,
         "fix": finding.remediation,
@@ -761,6 +1044,9 @@ def _observation_to_payload(finding: ObservationFinding) -> JsonObject:
         ),
         "declared_by": finding.declared_by or {},
     }
+    if finding.bom_ref is not None:
+        payload["component_bom_ref"] = finding.bom_ref
+    return payload
 
 
 def _source_finding_id(source: str, native_id: str) -> str:
@@ -790,11 +1076,6 @@ def _normalized_evidence(evidence: Mapping[str, Any]) -> JsonObject:
         for key, value in evidence.items()
         if key not in {"sarif_rule_id", "sarif_level", "categories"}
     }
-
-
-def _observation_component_identity(finding: ObservationFinding) -> str:
-    identity = finding.component.get("identity")
-    return identity if isinstance(identity, str) and identity else finding.subject_coordinate
 
 
 def _posture_scope(finding: PostureFinding) -> str:
@@ -834,6 +1115,22 @@ def _posture_evidence(finding: PostureFinding) -> JsonObject:
         return {"override_present": True, "manifest_path": manifest_path}
     if finding.rule_id == "openaca-posture-mcp-auto-approve":
         return {"auto_approve": True, "manifest_path": manifest_path}
+    if finding.rule_id == "openaca-posture-command-policy-allow":
+        # No BOM component backs this finding (a command-policy allow rule is
+        # not an inventoried component), so component_bom_ref is never set —
+        # this is the only field that distinguishes one allow rule from
+        # another sharing the same manifest_path. The pattern's first token
+        # can itself be an absolute path (e.g. `/usr/bin/foo`), so this goes
+        # through the same digest-preserving redaction as project_path in
+        # `_redact_payload_for_remote` before upload.
+        return {"command_prefix": finding.component.get("name"), "manifest_path": manifest_path}
+    if finding.rule_id == "openaca-posture-project-trust":
+        # Same rationale as command-policy-allow above: no BOM component, so
+        # this is the only distinguishing field across multiple trusted
+        # projects from one config. It IS an absolute path, so it goes
+        # through the same evidence-string redaction as every other evidence
+        # value in `_redact_payload_for_remote` before upload.
+        return {"project_path": finding.component.get("name"), "manifest_path": manifest_path}
     return {**_normalized_evidence(finding.evidence), "manifest_path": manifest_path}
 
 
@@ -851,7 +1148,13 @@ def _manifest_path(finding: PostureFinding) -> str:
 def _install_ref(finding: PostureFinding) -> str:
     name = finding.component.get("name")
     if isinstance(name, str) and "(" in name and name.endswith(")"):
-        return name.rsplit("(", maxsplit=1)[1][:-1]
+        install_source = name.rsplit("(", maxsplit=1)[1][:-1]
+        sanitized = strip_credential_tokens(install_source)
+        if sanitized:
+            return sanitized
+    identity = finding.component.get("identity")
+    if isinstance(identity, str) and identity:
+        return identity
     return _posture_component_identity(finding) or ""
 
 
@@ -861,6 +1164,9 @@ def _content_hash(bom: JsonObject) -> str:
 
 
 def _is_plugin_ref(ref: ComponentRef) -> bool:
+    """Retained for callers below; the COUNT goes through
+    `tools.scan._count_active_plugins` so disabled plugins are excluded
+    consistently with every other installed path (ADR-0055)."""
     return (ref.extra or {}).get("component_type") == "plugin"
 
 
@@ -925,13 +1231,11 @@ def _is_binary_mcp_component(
         isinstance(identity, str) and identity.startswith(("mcp-stdio/binary:", "mcp-stdio/local:"))
     ) or legacy_name.startswith(("mcp-stdio/binary:", "mcp-stdio/local:")):
         return True
-    # ADR-0029: binary/local MCPs now carry mcp-server/<name> identity.
-    # Distinguish from package-backed MCPs by absence of PURL and from
-    # package-manager-launched MCPs (npx/uvx) by the install_source first token.
+    # Source-less binary/local MCPs intentionally have no cross-BOM identity.
+    # Distinguish them from package-backed MCPs using typed component/source
+    # facts, never the configured display alias.
     if not (
         props_by_name.get("openaca:component_type") == "mcp_server"
-        and isinstance(identity, str)
-        and identity.startswith("mcp-server/")
         and not component_purl
         and "openaca:transport" not in props_by_name
         and "openaca:install_source" in props_by_name
@@ -942,13 +1246,8 @@ def _is_binary_mcp_component(
 
 
 def _is_package_mcp_component(props_by_name: dict[Any, Any]) -> bool:
-    identity = props_by_name.get("openaca:identity")
-    # Package-backed MCPs carry mcp-server/<name> graph identity. Distinguish
-    # them from binary MCPs by npx/uvx first token in install_source.
     if not (
         props_by_name.get("openaca:component_type") == "mcp_server"
-        and isinstance(identity, str)
-        and identity.startswith("mcp-server/")
         and "openaca:transport" not in props_by_name
         and "openaca:install_source" in props_by_name
     ):

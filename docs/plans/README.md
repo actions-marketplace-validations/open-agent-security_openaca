@@ -37,6 +37,17 @@ Run them in order; later plans depend on earlier ones unless noted.
 | 030 | [Identity semantics hardening](030-identity-hardening.md) | ✅ Done | 029 |
 | 031 | [Observation findings](031-observation-findings.md) | ✅ Done | 030 |
 | 032 | [External observation sources](032-external-observation-sources.md) | ✅ Done | 031 |
+| 033 | [Composition graph](033-composition-graph.md) | ✅ Done | 032 |
+| 034 | [MCP launch dependency resolution](034-mcp-launch-dependency-resolution.md) | ✅ Done | 033 |
+| 035 | [Plugin-first CLI primitives](035-plugin-first-cli-primitives.md) | ✅ Done | 034 |
+| 036 | [Triage command and exposure reports](036-triage-and-exposure-reports.md) | ⏸ Pending | 033, 035 |
+| 037 | [Agent component capability extraction](037-capability-extraction.md) | ⏸ Pending | 033 |
+| 038 | [Source-stable component identity](038-source-stable-component-identity.md) | ✅ Done | 033, 034, 037 |
+| 040 | [Multi-agent support](040-multi-agent-support.md) | ✅ Done | 038 |
+| 041 | [Collector agent-rooted uploads](041-collector-agent-rooted-uploads.md) | ✅ Done | 040 |
+| 042 | [Cursor agent kind](042-cursor-agent-kind.md) | ✅ Done | 040 |
+| 043 | [Codex agent kind](043-codex-agent-kind.md) | ✅ Done | 042 |
+| 044 | [Remote policy compilation](044-remote-policy-compilation.md) | ✅ Done | 043 |
 
 Status legend: 🟡 active · ✅ done · ⏸ pending · 🔴 blocked.
 
@@ -80,4 +91,6 @@ audit before implementation is marked complete:
 - Active disclosure pipeline at scale.
 - `type: exposure` and `type: config` records.
 - T3 (hash-based) advisories.
-- Cursor / Windsurf manifest parsers.
+- Windsurf manifest parsers. (Cursor moved into scope as plan 042 — the
+  agent-kind mechanism from plan 040 made a second runtime an extension rather
+  than a re-root.)

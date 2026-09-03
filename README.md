@@ -70,13 +70,23 @@ This scans your user-level Claude Code config (`~/.claude`). Add
 `--project <path>` to include project-local skills, MCP servers, commands,
 agents, hooks, and plugin manifests.
 
+To generate a component-centric exposure report from the same scan evidence:
+
+```bash
+openaca scan endpoint --report exposure --format markdown --output openaca-exposure-report.md
+```
+
+Exposure reports are static composition reports. They rank components using
+available scan evidence; they do not monitor runtime behavior or prove
+exploitability.
+
 ### Try it on a sample project
 
-Drop a sample `mcp.json` in any empty directory and scan it:
+Drop a sample `.mcp.json` in any empty directory and scan it:
 
 ```bash
 mkdir openaca-demo && cd openaca-demo
-cat > mcp.json <<'EOF'
+cat > .mcp.json <<'EOF'
 {
   "mcpServers": {
     "git": {
@@ -97,20 +107,21 @@ Inventory
 repo .
 └── direct components/
     └── MCPs/ (1)
-        └── @cyanheads/git-mcp-server@1.1.0 (stdio via npx) (from mcp.json)  [! GHSA-3q26-f695-pp76]
+        └── @cyanheads/git-mcp-server@1.1.0 (stdio via npx) (from .mcp.json)  [! GHSA-3q26-f695-pp76]
 
 Findings
 
 Found 1 vulnerability in 1 package.
 
 @cyanheads/git-mcp-server 1.1.0
-  location: mcp.json
+  location: .mcp.json
   fix:      upgrade to >=2.1.5
 
   HIGH  GHSA-3q26-f695-pp76  fixed in 2.1.5  @cyanheads/git-mcp-server vulnerable to command injection in several tools  [osv.dev]
+        owasp-asi: ASI02, ASI05  [owasp-agentic-top-10-2026]
 
 Next
-  emit Agent BOM: openaca bom repo --target . --output openaca-bom.json
+  emit Agent BOM: openaca bom repo --target . --output-dir boms/
 ```
 
 For clean scans, posture examples, and expected output, clone the
@@ -131,6 +142,51 @@ installed-on-this-machine.
 
 See [Scan Modes](https://github.com/open-agent-security/openaca/blob/main/docs/concepts/scan-modes.md)
 for the details, including `--project <path>`.
+
+## Endpoint policy for Claude Code
+
+OpenACA can compile an admission and risk policy into a Claude Code managed
+settings drop-in for one endpoint. Compilation scans the endpoint first, so
+risk-gate results and the resulting artifact reflect the installed components
+on that machine. OpenACA writes the artifact you name; an administrator or
+device-management tool installs it into Claude Code's system settings directory.
+
+```bash
+openaca policy validate policy.yaml
+openaca policy compile policy.yaml --target "$HOME/.claude" --host claude --output /tmp/50-openaca-policy.json
+sudo install -m 644 /tmp/50-openaca-policy.json "/Library/Application Support/ClaudeCode/managed-settings.d/50-openaca-policy.json"
+```
+
+When a remote policy is configured, the equivalent endpoint command fetches
+the current organization policy before doing the same fresh local scan and
+compilation:
+
+```bash
+openaca remote configure --token "$OPENACA_REMOTE_TOKEN"
+openaca remote policy compile --target "$HOME/.claude" --host claude --output /tmp/50-openaca-policy.json
+sudo install -m 644 /tmp/50-openaca-policy.json "/Library/Application Support/ClaudeCode/managed-settings.d/50-openaca-policy.json"
+```
+
+It does not install the artifact. If the remote has no policy, cannot be
+reached, or returns an invalid policy, compilation fails without replacing an
+existing artifact.
+
+The current Claude target can enforce exact MCP admission, explicit plugin
+blocks, and a category-wide block on standalone skills. It does not provide a
+managed allowlist for already-installed plugins. A policy with
+`plugins.default: blocked` is therefore reported as not enforceable for
+Claude Code.
+
+After deploying an artifact, start a fresh Claude session and check `/status`.
+It must show the file drop-in as a selected managed source. For a blocked
+plugin, check `/plugin`'s **Installed** view and a command supplied by that
+plugin. Do not use `claude plugins list` as an effective-policy assertion: it
+can show a persisted installation record even when managed policy prevents the
+plugin from loading. For a standalone-skill block, check that a direct skill
+is unavailable while a skill supplied by an admitted plugin remains available.
+
+The [policy verification fixtures](https://github.com/open-agent-security/openaca-demo/tree/main/policy)
+provide copyable policy files and a full MCP, plugin, and skill test sequence.
 
 ## GitHub Action
 

@@ -79,7 +79,16 @@ def test_bom_endpoint_short_output_writes_cyclonedx_agent_bom_to_file(tmp_path):
 
     result = CliRunner().invoke(
         openaca_main,
-        ["bom", "endpoint", "--config-dir", str(config_dir), "-o", str(output)],
+        [
+            "bom",
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(config_dir),
+            "-o",
+            str(output),
+        ],
     )
 
     assert result.exit_code == 0, result.output
@@ -87,6 +96,117 @@ def test_bom_endpoint_short_output_writes_cyclonedx_agent_bom_to_file(tmp_path):
     doc = json.loads(output.read_text(encoding="utf-8"))
     assert doc["bomFormat"] == "CycloneDX"
     assert any(c.get("purl") == "pkg:npm/%40mcpjam/inspector@1.4.2" for c in doc["components"])
+
+
+def test_bom_endpoint_config_dir_without_kind_is_a_hard_error(tmp_path):
+    result = CliRunner().invoke(openaca_main, ["bom", "endpoint", "--config-dir", str(tmp_path)])
+
+    assert result.exit_code != 0
+    assert "--config-dir requires --kind" in result.output
+
+
+def test_bom_endpoint_unknown_kind_is_a_hard_error(tmp_path):
+    result = CliRunner().invoke(
+        openaca_main,
+        ["bom", "endpoint", "--kind", "not-a-real-kind", "--config-dir", str(tmp_path)],
+    )
+
+    assert result.exit_code != 0
+    assert "unknown agent kind" in result.output.lower()
+
+
+def test_bom_diff_command_renders_text_summary(tmp_path):
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(
+        json.dumps(
+            _diff_bom(
+                components=[
+                    _diff_component("plugin/demo", "plugin/demo", "plugin", version="1.0.0")
+                ],
+                dependencies=[],
+            )
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            _diff_bom(
+                components=[
+                    _diff_component("plugin/demo", "plugin/demo", "plugin", version="1.1.0"),
+                    _diff_component("mcp/new", "mcp-server/new", "mcp_server"),
+                ],
+                dependencies=[{"ref": "openaca:target", "dependsOn": ["plugin/demo", "mcp/new"]}],
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        openaca_main,
+        ["bom", "diff", "--before", str(before_path), "--after", str(after_path)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "BOM diff: 1 added, 0 removed, 1 changed" in result.output
+    assert "+ mcp-server/new (mcp_server) [mcp/new]" in result.output
+    assert "~ plugin/demo (plugin) version 1.1.0 [plugin/demo]" in result.output
+    assert "version: 1.0.0 -> 1.1.0" in result.output
+    assert "+ openaca:target -> mcp/new" in result.output
+
+
+def test_bom_diff_command_can_emit_json(tmp_path):
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(json.dumps(_diff_bom()), encoding="utf-8")
+    after_path.write_text(
+        json.dumps(
+            _diff_bom(
+                components=[_diff_component("mcp/new", "mcp-server/new", "mcp_server")],
+                dependencies=[{"ref": "openaca:target", "dependsOn": ["mcp/new"]}],
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        openaca_main,
+        [
+            "bom",
+            "diff",
+            "--before",
+            str(before_path),
+            "--after",
+            str(after_path),
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["added_components"] == [
+        {
+            "bom_ref": "mcp/new",
+            "identity": "mcp-server/new",
+            "component_type": "mcp_server",
+            "name": "mcp-server/new",
+            "version": None,
+            "purl": None,
+            "git_commit_sha": None,
+            "artifact_coordinates": None,
+            "url": None,
+            "install_source": None,
+            "git_ref": None,
+            "transport": None,
+            "source_provenance": None,
+            "match_coordinate": None,
+            "scope": None,
+            "capabilities": None,
+            "capability_coverage": None,
+        }
+    ]
+    assert payload["added_edges"] == [{"parent": "openaca:target", "child": "mcp/new"}]
 
 
 def test_scan_bom_verbose_renders_repo_inventory_from_bom(tmp_path):
@@ -119,8 +239,10 @@ def test_scan_bom_verbose_renders_repo_inventory_from_bom(tmp_path):
     # The inventory tree (root + component leaf) and the count now live in the
     # default stdout card; the BOM-sourced scan reconstructs the same tree as a
     # direct repo scan.
-    assert f"repo {tmp_path}" in direct.output
-    assert f"repo {tmp_path}" in from_bom.output
+    # Both trees root at the agent that loads the composition, not the scan
+    # path — so the BOM-sourced scan reconstructs the same root as the direct one.
+    assert "\nClaude Code\n" in direct.output
+    assert "\nClaude Code\n" in from_bom.output
     assert "Scanned 1 manifest, 1 component" in direct.output
     assert "Scanned 1 manifest, 1 component" in from_bom.output
     assert expected in direct.output
@@ -146,11 +268,22 @@ def test_scan_bom_verbose_renders_endpoint_inventory_from_bom(tmp_path):
     bom_path = tmp_path / "endpoint.bom.json"
     bom_result = CliRunner().invoke(
         openaca_main,
-        ["bom", "endpoint", "--config-dir", str(config_dir), "--output", str(bom_path)],
+        [
+            "bom",
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(config_dir),
+            "--output",
+            str(bom_path),
+        ],
     )
     assert bom_result.exit_code == 0, bom_result.output
 
-    direct = CliRunner().invoke(scan_main, ["endpoint", "--config-dir", str(config_dir), "-v"])
+    direct = CliRunner().invoke(
+        scan_main, ["endpoint", "--kind", "claude-code", "--config-dir", str(config_dir), "-v"]
+    )
     from_bom = CliRunner().invoke(scan_main, ["bom", "--input", str(bom_path), "-v"])
 
     assert direct.exit_code == 0, direct.output
@@ -171,7 +304,7 @@ def test_scan_bom_reuses_matching_without_posture_replay(tmp_path):
         "version": 1,
         "metadata": {
             "properties": [
-                {"name": "openaca:schema_version", "value": "0.1"},
+                {"name": "openaca:schema_version", "value": "0.3"},
                 {"name": "openaca:target_type", "value": "bom"},
             ]
         },
@@ -218,7 +351,7 @@ def test_scan_bom_flat_package_keeps_stored_agent_dependency_scope(tmp_path):
         "version": 1,
         "metadata": {
             "properties": [
-                {"name": "openaca:schema_version", "value": "0.1"},
+                {"name": "openaca:schema_version", "value": "0.3"},
                 {"name": "openaca:target_type", "value": "bom"},
             ]
         },
@@ -249,6 +382,8 @@ def test_scan_bom_flat_package_keeps_stored_agent_dependency_scope(tmp_path):
     payload = json.loads(result.stdout)
     assert payload["stats"]["components"] == 1
     assert any(f["id"] == "GHSA-6xpm-ggf7-wc3p" for f in payload["findings"])
+    finding = next(f for f in payload["findings"] if f["id"] == "GHSA-6xpm-ggf7-wc3p")
+    assert finding["bom_ref"] == "pkg:npm/mcp-remote@0.1.0"
 
 
 def test_scan_bom_nontarget_metadata_component_keeps_stored_scope(tmp_path):
@@ -272,7 +407,7 @@ def test_scan_bom_nontarget_metadata_component_keeps_stored_scope(tmp_path):
                 "version": "2.0.0",
             },
             "properties": [
-                {"name": "openaca:schema_version", "value": "0.1"},
+                {"name": "openaca:schema_version", "value": "0.3"},
                 {"name": "openaca:target_type", "value": "bom"},
             ],
         },
@@ -322,7 +457,7 @@ def test_scan_bom_graph_backed_uses_graph_path(tmp_path):
                 "properties": [{"name": "openaca:component_type", "value": "target"}],
             },
             "properties": [
-                {"name": "openaca:schema_version", "value": "0.1"},
+                {"name": "openaca:schema_version", "value": "0.3"},
                 {"name": "openaca:target_type", "value": "bom"},
             ],
         },
@@ -393,6 +528,10 @@ def test_scan_bom_rejects_include_posture(tmp_path):
 
 def test_bom_repo_excludes_bare_package_json_as_software_dependency(tmp_path):
     """bom repo must not include bare package.json deps (software-dependency scope)."""
+    # A repo declaring no agent emits no document at all (ADR-0044), so declare
+    # one — the exclusion under test is about scope, not about discovery.
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
     (tmp_path / "package.json").write_text(
         '{"name":"app","version":"1.0.0","dependencies":{"lodash":"4.17.20"}}',
         encoding="utf-8",
@@ -404,6 +543,32 @@ def test_bom_repo_excludes_bare_package_json_as_software_dependency(tmp_path):
     assert not any("lodash" in (p or "") for p in purls), (
         "bare package.json deps are software-dependency and must not appear in the agent BOM"
     )
+
+
+def test_bom_cli_repo_emits_capability_properties(tmp_path):
+    """The direct `bom repo` CLI path (no tools/scan.py) annotates + emits capabilities."""
+    skill_dir = tmp_path / ".claude" / "skills" / "bashful"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: bashful\ndescription: runs bash\nallowed-tools: Bash(*)\n---\nbody\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(openaca_main, ["bom", "repo", "--target", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.output)
+    skill = next(
+        c
+        for c in doc["components"]
+        if any(
+            p["name"] == "openaca:component_type" and p["value"] == "skill"
+            for p in c.get("properties", [])
+        )
+    )
+    props = {p["name"]: p["value"] for p in skill["properties"]}
+    assert props["openaca:capability_coverage"] in {"partial", "complete"}
+    assert any(c["name"] == "shell_exec" for c in json.loads(props["openaca:capabilities"]))
 
 
 def test_bom_repo_warns_on_parse_failures(tmp_path):
@@ -494,7 +659,49 @@ def test_bom_endpoint_surfaces_resolver_warnings(tmp_path):
     output = tmp_path / "endpoint.bom.json"
     result = CliRunner().invoke(
         openaca_main,
-        ["bom", "endpoint", "--config-dir", str(config_dir), "-o", str(output)],
+        [
+            "bom",
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(config_dir),
+            "-o",
+            str(output),
+        ],
     )
     assert result.exit_code == 0, result.output
     assert "ghost@mp enabled but missing from installed_plugins.json" in result.output
+
+
+def _diff_bom(
+    *, components: list[dict] | None = None, dependencies: list[dict] | None = None
+) -> dict:
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.7",
+        "metadata": {"component": {"bom-ref": "openaca:target", "type": "application"}},
+        "components": components or [],
+        "dependencies": dependencies or [],
+    }
+
+
+def _diff_component(
+    bom_ref: str,
+    identity: str,
+    component_type: str,
+    *,
+    version: str | None = None,
+) -> dict:
+    component = {
+        "type": "application",
+        "bom-ref": bom_ref,
+        "name": identity,
+        "properties": [
+            {"name": "openaca:identity", "value": identity},
+            {"name": "openaca:component_type", "value": component_type},
+        ],
+    }
+    if version is not None:
+        component["version"] = version
+    return component

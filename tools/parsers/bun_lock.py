@@ -32,19 +32,22 @@ from pathlib import Path
 from tools.component_ref import ComponentRef
 
 
-def parse(path: Path) -> list[ComponentRef]:
+def parse(path: Path, *, strict: bool = False) -> list[ComponentRef]:
     try:
         raw = path.read_text()
-    except (OSError, UnicodeDecodeError):
-        return []
-    try:
         data = json.loads(_strip_trailing_commas(raw))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        if strict:
+            raise
         return []
     if not isinstance(data, dict):
+        if strict:
+            raise ValueError("bun.lock must contain an object")
         return []
     packages = data.get("packages")
     if not isinstance(packages, dict):
+        if strict:
+            raise ValueError("bun.lock packages must be an object")
         return []
     workspaces = data.get("workspaces")
     runtime_keys: set[str] | None = None
@@ -57,14 +60,20 @@ def parse(path: Path) -> list[ComponentRef]:
         if runtime_keys is not None and key not in runtime_keys:
             continue  # devDependencies-only; not shipped at plugin runtime
         if not isinstance(entry, list) or not entry:
+            if strict:
+                raise ValueError(f"bun.lock package {key!r} must be a non-empty array")
             continue
         spec = entry[0]
         if not isinstance(spec, str):
+            if strict:
+                raise ValueError(f"bun.lock package {key!r} must start with a name@version string")
             continue
         # "@scope/name@1.2.3" -> ("@scope/name", "@", "1.2.3");
         # "name@1.2.3" -> ("name", "@", "1.2.3").
         name, _, version = spec.rpartition("@")
         if not name or not version:
+            if strict:
+                raise ValueError(f"bun.lock package {key!r} has an invalid name@version")
             continue
         refs.append(
             ComponentRef(

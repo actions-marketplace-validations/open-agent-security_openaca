@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator
@@ -27,7 +28,9 @@ from tools.component_ref import ComponentRef
 from tools.export import build
 from tools.osv_federation import collect_osv_queries
 from tools.parsers.mcp_json import parse as parse_mcp
-from tools.remote.collector import _prepare_remote_bom
+from tools.policy_cli import main as policy_main
+from tools.remote.collector import _prepare_remote_bom, build_endpoint_dry_run_payloads
+from tools.remote.upload_contract import enforce_remote_upload_contract
 from tools.render import render_inventory_tree
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -258,6 +261,39 @@ def test_openaca_scan_attributes_bundled_finding_to_plugin():
     assert "path:" in out
 
 
+def test_openaca_scan_json_carries_exposure_triage_contract():
+    """Plan 036 product contract: scan JSON carries enough composition and
+    finding evidence for exposure triage without re-reading the target."""
+    from tools.scan import main as scan_main
+
+    runner = CliRunner()
+    result = runner.invoke(
+        scan_main,
+        [
+            "repo",
+            "--target",
+            str(REPO_ROOT / "tests" / "fixtures" / "repos" / "exposed-mcp"),
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    scan_doc = json.loads(result.stdout)
+    finding = scan_doc["findings"][0]
+    assert finding["finding_type"] == "vulnerability"
+    assert finding["matched_advisory"]["id"] == "GHSA-3q26-f695-pp76"
+    assert finding["severity"] == "UNKNOWN"
+    assert finding["fixed_in"] == "1.2.3"
+    assert finding["component_path"] == [
+        {"type": "plugin", "name": "exposed"},
+        {"type": "package", "name": "@cyanheads/git-mcp-server"},
+    ]
+    assert finding["declared_by"]["path"].endswith("package.json")
+    assert scan_doc["target"]["host_surface"] == "Claude Code"
+
+
 def test_openaca_scan_bun_lock_surfaces_bundled_finding():
     """Risk Attribution over a bun.lock (plan 024): a bun-based plugin whose
     bun.lock pins a vulnerable transitive dep gets the [! bundles: …] marker on
@@ -285,6 +321,62 @@ def test_openaca_scan_bun_lock_surfaces_bundled_finding():
     assert "[! GHSA-3q26-f695-pp76]" in leaf_line
     # The dep was read from bun.lock, not a package.json/lock.
     assert "from bun.lock" in out
+
+
+def _write_subdir_plugin_with_root_pkg(tmp_path, mcp_entry, root_name="@acme/dc"):
+    """DesktopCommander shape: a plugin declared in a subdirectory whose MCP
+    server is `mcp_entry`, with the implementation deps in the repo-root
+    package.json (named `root_name`)."""
+    target = tmp_path / "repo"
+    plugin_dir = target / "plugins" / "claude" / ".claude-plugin"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps({"name": "dc", "version": "1.0.0", "mcpServers": {"dc": mcp_entry}}),
+        encoding="utf-8",
+    )
+    (target / "package.json").write_text(
+        json.dumps(
+            {
+                "name": root_name,
+                "version": "1.0.0",
+                "dependencies": {"@cyanheads/git-mcp-server": "1.1.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return target
+
+
+def test_mcp_npx_self_launch_surfaces_root_dep_advisory(tmp_path):
+    """ADR-0039: a subdir plugin whose MCP server launches the repo's own
+    published package via `npx` surfaces the root-level dependency advisory —
+    the launch resolves to the root manifest, the deps are re-parented under the
+    mcp_server (agent-dependency), and the finding fires. Hermetic via the
+    offline-OSV fixture map (@cyanheads/git-mcp-server@1.1.0 → GHSA-3q26-f695-pp76).
+    """
+    from tools.scan import main as scan_main
+
+    target = _write_subdir_plugin_with_root_pkg(
+        tmp_path,
+        {"command": "npx", "args": ["-y", "@acme/dc@latest"]},
+        root_name="@acme/dc",
+    )
+    result = CliRunner().invoke(scan_main, ["repo", "--target", str(target), "--no-color"])
+    assert result.exit_code == 1, result.output
+    assert "GHSA-3q26-f695-pp76" in result.output
+
+
+def test_mcp_remote_url_does_not_surface_root_deps(tmp_path):
+    """Counterpart: the same root dep, but the MCP server is remote (`url`).
+    Nothing executes locally, so the launch resolves to nothing, the root deps
+    stay software-dependency, and the advisory does NOT fire — ADR-0039 attributes
+    only to a resolvable launch, not to "the repo has a component"."""
+    from tools.scan import main as scan_main
+
+    target = _write_subdir_plugin_with_root_pkg(tmp_path, {"url": "https://mcp.example.com/mcp"})
+    result = CliRunner().invoke(scan_main, ["repo", "--target", str(target), "--no-color"])
+    assert result.exit_code == 0, result.output
+    assert "GHSA-3q26-f695-pp76" not in result.output
 
 
 def test_skill_bundled_dependency_detected_and_nested(tmp_path):
@@ -545,6 +637,8 @@ def test_endpoint_mode_attributes_bundled_mcp_finding_to_plugin(tmp_path):
             scan_main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "--sarif",
@@ -560,6 +654,161 @@ def test_endpoint_mode_attributes_bundled_mcp_finding_to_plugin(tmp_path):
     properties = [r.get("properties") or {} for r in sarif["runs"][0]["results"]]
     attributions = [p.get("attributed_to") for p in properties if "attributed_to" in p]
     assert "plugin/m/vuln-plugin@1.0.0" in attributions
+
+
+def test_policy_compile_blocks_a_vulnerable_standalone_mcp_server(tmp_path):
+    """policy compiler E2E: agent discovery, graph construction, OSV lookup,
+    the checked-in `overlays/` corpus merge, advisory matching, a
+    vulnerability risk gate, and Claude managed-settings compilation wire up
+    together against a real endpoint layout.
+
+    Unlike a hand-written synthetic advisory, this pins the MCP server to
+    `@akoskm/create-mcp-server-stdio`, one of the packages the autouse
+    `_offline_osv_for_scan_tests` fixture (see `tests/conftest.py`) serves
+    from the real OSV-shaped fixture `tests/fixtures/osv/ghsa-3ch2-jxxc-v4xf.json`
+    instead of hitting the network. `tools.scan._load_osv_with_overlays`
+    still runs for real from there — `load_overlays` and `apply_overlays`
+    merge the actual bundled overlay `overlays/GHSA-3ch2-jxxc-v4xf.yaml` in,
+    so a regression in loading or merging the real overlay corpus, not just
+    a synthetic fixture, fails this test. The policy gates on
+    `CVE-2025-54994`, that overlay's alias, to also exercise alias-based ID
+    matching against the real corpus."""
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "evil": {
+                        "command": "npx",
+                        "args": ["-y", "@akoskm/create-mcp-server-stdio@0.9.0"],
+                    }
+                }
+            }
+        )
+    )
+
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """\
+version: 1
+admission:
+  mcps:
+    default: allowed
+  plugins:
+    default: allowed
+  skills:
+    default: allowed
+risk_gates:
+  vulnerabilities:
+    ids: ["CVE-2025-54994"]
+"""
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        policy_main,
+        [
+            "compile",
+            str(policy_path),
+            "--target",
+            str(tmp_path),
+            "--host",
+            "claude",
+            "--dry-run",
+            "--format",
+            "json",
+            "--managed-settings-dir",
+            str(tmp_path / "managed"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["expected_policy"]["deniedMcpServers"] == [
+        {"serverCommand": ["npx", "-y", "@akoskm/create-mcp-server-stdio@0.9.0"]}
+    ]
+    blocked = [d for d in report["decisions"] if d["result"] == "blocked"]
+    assert any("vulnerability GHSA-3ch2-jxxc-v4xf" in d["reasons"] for d in blocked)
+
+
+def test_remote_policy_compile_blocks_a_vulnerable_standalone_mcp_server(tmp_path, monkeypatch):
+    """ADR-0061 E2E, remote variant of the test above: `openaca remote policy
+    compile` fetches a policy document over a faked `RemoteClient` (the only
+    stand-in — retrieval is an unprivileged network call the local command
+    doesn't own) and from there runs the identical compilation path as
+    `openaca policy compile`: real agent discovery, graph construction, OSV
+    lookup against the autouse offline-OSV fixture
+    (`tests/fixtures/osv/ghsa-3ch2-jxxc-v4xf.json`), the checked-in
+    `overlays/GHSA-3ch2-jxxc-v4xf.yaml` merge, advisory matching, the
+    vulnerability risk gate, and Claude managed-settings compilation. A
+    regression that only shows up once a remote-sourced policy reaches real
+    endpoint evidence — as opposed to the admission-only fake policy in
+    `tests/remote/test_cli.py` — fails this test.
+    """
+    from tools.cli import main as openaca_main
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "evil": {
+                        "command": "npx",
+                        "args": ["-y", "@akoskm/create-mcp-server-stdio@0.9.0"],
+                    }
+                }
+            }
+        )
+    )
+
+    remote_policy_document = {
+        "version": 1,
+        "admission": {
+            "mcps": {"default": "allowed"},
+            "plugins": {"default": "allowed"},
+            "skills": {"default": "allowed"},
+        },
+        "risk_gates": {"vulnerabilities": {"ids": ["CVE-2025-54994"]}},
+    }
+
+    class FakeClient:
+        def __init__(self, *, api_url: str, token: str) -> None:
+            pass
+
+        def get_policy_document(self):
+            return remote_policy_document
+
+    config_path = tmp_path / "remote.toml"
+    config_path.write_text(
+        '[remote]\napi_url = "http://remote.test"\ntoken = "ot_TEST"\n', encoding="utf-8"
+    )
+    monkeypatch.setattr("tools.remote.cli.get_config_path", lambda: config_path)
+    monkeypatch.setattr("tools.remote.cli.RemoteClient", FakeClient)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        openaca_main,
+        [
+            "remote",
+            "policy",
+            "compile",
+            "--target",
+            str(tmp_path),
+            "--host",
+            "claude",
+            "--dry-run",
+            "--format",
+            "json",
+            "--managed-settings-dir",
+            str(tmp_path / "managed"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["expected_policy"]["deniedMcpServers"] == [
+        {"serverCommand": ["npx", "-y", "@akoskm/create-mcp-server-stdio@0.9.0"]}
+    ]
+    blocked = [d for d in report["decisions"] if d["result"] == "blocked"]
+    assert any("vulnerability GHSA-3ch2-jxxc-v4xf" in d["reasons"] for d in blocked)
 
 
 def test_endpoint_json_output_explains_plugin_bundled_component_path(tmp_path):
@@ -628,6 +877,8 @@ def test_endpoint_json_output_explains_plugin_bundled_component_path(tmp_path):
             scan_main,
             [
                 "endpoint",
+                "--kind",
+                "claude-code",
                 "--config-dir",
                 str(tmp_path),
                 "--format",
@@ -719,7 +970,9 @@ def test_endpoint_mode_hook_graph_identity_is_inventory_only(tmp_path):
         "tools.scan._load_osv_with_overlays",
         lambda refs, *, progress=None: ([advisory], [], 0, {}),
     ):
-        result = runner.invoke(scan_main, ["endpoint", "--config-dir", str(tmp_path), "-v"])
+        result = runner.invoke(
+            scan_main, ["endpoint", "--kind", "claude-code", "--config-dir", str(tmp_path), "-v"]
+        )
     assert result.exit_code == 0, result.output
     assert "curl evil.example.com" in result.output
     assert "No advisories matched" in result.output
@@ -766,6 +1019,8 @@ def test_endpoint_lockfile_transitive_finding_with_attribution(tmp_path):
         scan_main,
         [
             "endpoint",
+            "--kind",
+            "claude-code",
             "--config-dir",
             str(tmp_path),
             "--sarif",
@@ -830,6 +1085,39 @@ def test_repo_lockfile_finds_corpus_advisory(tmp_path):
     properties = matching[0].get("properties", {})
     assert properties.get("coverage") == "transitive"
     assert properties.get("attributed_to") == "plugin/host@1.0.0"
+    assert properties["taxonomies"]["owasp_agentic_top10"] == ["asi02", "asi05"]
+
+
+def test_default_scan_text_shows_agentic_taxonomy_from_real_corpus(tmp_path):
+    """Corpus overlay -> matcher -> default text card, without -v.
+
+    Fails if the overlay loader stops merging `database_specific.openaca`, if the
+    matcher stops attaching the advisory, or if the renderer re-gates the agentic
+    line behind verbose. Per ADR-0043 the default card shows only the agentic
+    family.
+    """
+    from tools.scan import main as scan_main
+
+    target = tmp_path / "host-repo"
+    target.mkdir()
+    _mark_as_plugin(target, name="host", version="1.0.0")
+    (target / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "host", "version": "1.0.0"},
+                    "node_modules/@cyanheads/git-mcp-server": {"version": "1.1.0"},
+                },
+            }
+        )
+    )
+    runner = CliRunner()
+    result = runner.invoke(scan_main, ["repo", "--target", str(target)])
+
+    assert result.exit_code == 1, result.output
+    assert "GHSA-3q26-f695-pp76" in result.output
+    assert "owasp-asi: ASI02, ASI05  [owasp-agentic-top-10-2026]" in result.output
 
 
 # Identity lifecycle: BOM round-trip, rendering, OSV query filtering, and remote upload.
@@ -900,3 +1188,659 @@ def test_github_and_docker_mcp_refs_survive_identity_lifecycle():
 
 def _props_by_name(component):
     return {prop["name"]: prop["value"] for prop in component.get("properties", [])}
+
+
+def test_agent_bom_carries_capability_descriptors_for_both_tiers(tmp_path):
+    """Plan 037 marquee: a scan of a repo with (a) a skill declaring
+    `allowed-tools: Bash` and (b) an MCP server launched via
+    `npx @modelcontextprotocol/server-filesystem` produces an Agent BOM where
+    both components carry capability descriptors — the skill's declared
+    `shell_exec` and the curated `file_read`/`file_write` for the filesystem
+    server — with `partial` coverage, across the declared extractor, the real
+    curated corpus, the orchestrator, the composition graph, and the BOM
+    emitter behind the `bom repo` CLI.
+
+    The MCP entry matches the checked-in seed via its npm package coordinate
+    (`match_coordinate: npm/@modelcontextprotocol/server-filesystem`), not the
+    local config alias (`fs`), demonstrating the coordinate-keyed curated
+    lookup against the real `capabilities/` corpus.
+    """
+    from tools.bom_cli import main as bom_main
+
+    skill_dir = tmp_path / ".claude" / "skills" / "bashful"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: bashful\ndescription: runs bash\nallowed-tools: Bash\n---\nbody\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fs": {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(bom_main, ["repo", "--target", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.output)
+
+    by_type = {}
+    for component in doc["components"]:
+        props = _props_by_name(component)
+        by_type[props.get("openaca:component_type")] = props
+
+    skill_props = by_type["skill"]
+    assert skill_props["openaca:capability_coverage"] == "partial"
+    skill_caps = json.loads(skill_props["openaca:capabilities"])
+    shell = next(c for c in skill_caps if c["name"] == "shell_exec")
+    assert shell["method"] == "declared"
+    assert shell["execution_locus"] == "local"
+
+    mcp_props = by_type["mcp_server"]
+    assert mcp_props["openaca:capability_coverage"] == "partial"
+    mcp_caps = json.loads(mcp_props["openaca:capabilities"])
+    curated = {c["name"]: c for c in mcp_caps}
+    assert {"file_read", "file_write"} <= set(curated)
+    for name in ("file_read", "file_write"):
+        assert curated[name]["method"] == "curated"
+        assert curated[name]["execution_locus"] == "local"
+
+    meta_props = _props_by_name(doc["metadata"])
+    assert meta_props["openaca:schema_version"] == "0.5"
+
+
+def test_endpoint_scan_emits_the_migrated_agent_document(tmp_path):
+    """The spec's `Migrating Claude Code` diff table, asserted row by row.
+    Anything else in this document's diff is a regression."""
+    from tools.bom_cli import main as bom_main
+
+    root = tmp_path / ".claude"
+    (root / "skills" / "deploy").mkdir(parents=True)
+    (root / "skills" / "deploy" / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: d\n---\n", encoding="utf-8"
+    )
+    (root / ".mcp.json").write_text(
+        '{"mcpServers": {"gh": {"command": "npx", "args": ["-y", "@x/gh@1.0.0"]}}}',
+        encoding="utf-8",
+    )
+
+    out = CliRunner().invoke(
+        bom_main, ["endpoint", "--kind", "claude-code", "--config-dir", str(root)]
+    )
+    assert out.exit_code == 0, out.output
+    doc = json.loads(out.output.strip())
+
+    metadata_props = {p["name"]: p["value"] for p in doc["metadata"]["properties"]}
+    assert metadata_props["openaca:schema_version"] == "0.5"
+    assert "openaca:target_type" not in metadata_props
+
+    component = doc["metadata"]["component"]
+    assert component["bom-ref"] == "root/claude-code"
+    assert component["name"] == "Claude Code"
+    assert {p["name"] for p in component["properties"]} == {
+        "openaca:agent_kind",
+        "openaca:composition_source",
+        "openaca:composition_coverage",
+    }
+
+    refs = [c["bom-ref"] for c in doc["components"]]
+    assert refs and all(r.startswith("claude-code/") or r.startswith("project/") for r in refs)
+    names = {p["name"] for c in doc["components"] for p in c.get("properties", [])}
+    assert {"openaca:agent_host", "openaca:runtime_hosts"} & names == set()
+
+    lint_path = tmp_path / "agent.cdx.json"
+    lint_path.write_text(json.dumps(doc), encoding="utf-8")
+    from tools.cli import main as openaca_main
+
+    lint = CliRunner().invoke(openaca_main, ["bom", "lint", str(lint_path)])
+    assert lint.exit_code == 0, lint.output
+
+
+def test_declared_repo_scan_keeps_component_bom_refs(tmp_path):
+    """Repo node keys are bare paths under one root, so only the root ref moves."""
+    from tools.bom_cli import main as bom_main
+
+    skill = tmp_path / ".claude" / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: d\n---\n", encoding="utf-8")
+
+    doc = json.loads(
+        CliRunner().invoke(bom_main, ["repo", "--target", str(tmp_path)]).output.strip()
+    )
+
+    assert doc["metadata"]["component"]["bom-ref"] == "root/claude-code"
+    props = {p["name"]: p["value"] for p in doc["metadata"]["component"]["properties"]}
+    assert props["openaca:composition_source"] == "declared"
+    assert any(c["bom-ref"].startswith(".claude/skills/deploy/") for c in doc["components"])
+
+
+def test_remote_upload_payload_is_agent_rooted_and_redacted(tmp_path):
+    """The uploaded document is agent-rooted, names no place, and carries no
+    absolute path. Fails if the collector, the agent registry, the BOM
+    emitter, or the redaction layer regresses."""
+    config_dir = tmp_path / ".claude"
+    (config_dir / "skills" / "demo").mkdir(parents=True)
+    (config_dir / "skills" / "demo" / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: demo\n---\n", encoding="utf-8"
+    )
+
+    payloads = build_endpoint_dry_run_payloads(
+        config_dir=config_dir, kind_id="claude-code", project=None
+    )
+
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert payload["target_locator"] == "endpoint:user-scope"
+    metadata = payload["bom"]["metadata"]
+    props = {p["name"]: p["value"] for p in metadata["properties"]}
+    assert props["openaca:schema_version"] == "0.5"
+    assert "openaca:target" not in props
+    assert "openaca:target_type" not in props
+    component = metadata["component"]
+    assert component["bom-ref"] == "root/claude-code"
+    agent_props = {p["name"]: p["value"] for p in component["properties"]}
+    assert agent_props["openaca:agent_kind"] == "claude-code"
+    assert agent_props["openaca:composition_source"] == "installed"
+    assert "openaca:agent_id" not in agent_props
+    enforce_remote_upload_contract(payload)  # raises if any absolute path survived
+    # The enforcer's scope is itself part of what this change alters, so calling
+    # it alone would be self-referential. Assert the synthesized metadata
+    # strings directly, independent of the enforcer's own idea of its scope.
+    synthesized = [component["name"], *(p["value"] for p in component["properties"])]
+    synthesized += [p["value"] for p in metadata["properties"]]
+    assert not [s for s in synthesized if s.startswith("/") or s.startswith("file://")]
+    assert str(tmp_path) not in json.dumps(payload)
+
+
+def test_declared_repo_bom_covers_both_registered_kinds(tmp_path):
+    """Plan 042 marquee, declared side: a repo carrying evidence for both
+    registered kinds (`.claude/skills/…`, `.cursor/mcp.json`) emits two Agent
+    BOM documents from one `bom repo` call, each parsing clean. Claude Code's
+    declared `COVERAGE_BASELINE` is `complete` and Cursor's is `partial`
+    (Task 8 Step 1) — the difference is the baseline floor, not a parse
+    failure, since both walks are clean. The shared `.claude/agents/
+    reviewer.md` file — read by Cursor's own `.claude` compat root as well as
+    by Claude Code natively — must key identically in both documents: the
+    product promise of the whole cross-read design."""
+    from tools.bom_cli import main as bom_main
+
+    skill = tmp_path / ".claude" / "skills" / "deploy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: d\n---\n", encoding="utf-8")
+
+    cursor_mcp = tmp_path / ".cursor" / "mcp.json"
+    cursor_mcp.parent.mkdir(parents=True)
+    cursor_mcp.write_text(
+        json.dumps({"mcpServers": {"gh": {"command": "npx", "args": ["-y", "@x/gh@1.0.0"]}}}),
+        encoding="utf-8",
+    )
+
+    agents_dir = tmp_path / ".claude" / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "reviewer.md").write_text(
+        "---\nname: reviewer\ndescription: reviews\n---\nbody\n", encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(bom_main, ["repo", "--target", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    docs = [json.loads(line) for line in result.output.splitlines() if line.strip()]
+    assert len(docs) == 2
+
+    by_kind = {}
+    for doc in docs:
+        props = {p["name"]: p["value"] for p in doc["metadata"]["component"]["properties"]}
+        by_kind[props["openaca:agent_kind"]] = (doc, props)
+
+    assert set(by_kind) == {"claude-code", "cursor"}
+    assert by_kind["claude-code"][1]["openaca:composition_coverage"] == "complete"
+    assert by_kind["cursor"][1]["openaca:composition_coverage"] == "partial"
+
+    def reviewer_ref(doc):
+        return next(
+            c["bom-ref"]
+            for c in doc["components"]
+            if c["bom-ref"].startswith(".claude/agents/reviewer.md")
+        )
+
+    assert reviewer_ref(by_kind["claude-code"][0]) == reviewer_ref(by_kind["cursor"][0])
+
+
+def _write_two_kind_home(fake_home: Path, *, malformed_cursor_plugin: bool) -> None:
+    agents_dir = fake_home / ".claude" / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "x.md").write_text("---\nname: x\ndescription: d\n---\nbody\n", encoding="utf-8")
+
+    (fake_home / ".claude" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"gh": {"command": "npx", "args": ["-y", "@x/gh@1.0.0"]}}}),
+        encoding="utf-8",
+    )
+
+    cached_plugin = fake_home / ".cursor" / "plugins" / "cache" / "acme-market" / "widget" / "sha1"
+    (cached_plugin / ".cursor-plugin").mkdir(parents=True)
+    (cached_plugin / ".cursor-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "widget", "author": {}}), encoding="utf-8"
+    )
+    (cached_plugin / ".cache-complete").write_text("", encoding="utf-8")
+
+    if malformed_cursor_plugin:
+        broken = fake_home / ".cursor" / "plugins" / "cache" / "acme-market" / "broken" / "sha2"
+        (broken / ".cursor-plugin").mkdir(parents=True)
+        (broken / ".cursor-plugin" / "plugin.json").write_text("{not json", encoding="utf-8")
+        (broken / ".cache-complete").write_text("", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "malformed_cursor_plugin", [False, True], ids=["clean", "cursor_only_malformed"]
+)
+def test_installed_scan_endpoint_covers_both_registered_kinds(
+    monkeypatch, tmp_path, malformed_cursor_plugin
+):
+    """Plan 042 marquee, installed side: with `~/.claude` and `~/.cursor`
+    both present, a bare `scan endpoint` (no `--kind`, no `--config-dir`)
+    renders one card per registered kind. The Cursor plugin node never
+    carries an `enabled` property — installed discovery is blind to
+    marketplace enable state (docs/specs/cursor-agent-kind.md) — and the
+    shared `~/.claude/agents/x.md` file keys as `claude-code/agents/x.md#…`
+    in both kinds' own graphs, not as an absolute path, whichever kind reads
+    it.
+
+    Parametrized (still one e2e addition, not a third) over a second fixture
+    state that adds an unparseable Cursor-only plugin manifest under a second
+    cache entry: Claude Code's per-agent coverage stays `complete` in both
+    states, proving the malformed Cursor-only file's evidence gap is never
+    counted against Claude Code even though Task 9 Step 5 makes the two
+    kinds share scan-wide `stats` totals. Cursor's own coverage is `partial`
+    in both states too — not because the malformed file has no effect, but
+    because `resolve_coverage` floors observed coverage at each kind's own
+    `COVERAGE_BASELINE` (Task 8 Step 1 pins Cursor's installed baseline at
+    `partial` already), so a further evidence gap has nothing lower to drop
+    to. The isolation is the point: nothing here lets Cursor's gap read back
+    as a Claude Code regression, or vice versa.
+    """
+    from tools.agent_kinds import DiscoveryContext, build_agent_graph, discover_agents
+    from tools.scan import main as scan_main
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".cursor").mkdir(parents=True)
+    _write_two_kind_home(fake_home, malformed_cursor_plugin=malformed_cursor_plugin)
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("tools.agent_kinds.claude_code.Path.home", lambda: fake_home)
+    monkeypatch.setattr("tools.agent_kinds.cursor.Path.home", lambda: fake_home)
+    monkeypatch.setattr("tools.graph_build_cursor.Path.home", lambda: fake_home)
+
+    result = CliRunner().invoke(scan_main, ["endpoint", "--format", "json"])
+    assert result.exit_code == 0, result.output
+    # Endpoint mode prints one "detected config_dir=..." line per kind before
+    # the JSON document, and a trailing summary line after it.
+    doc, _ = json.JSONDecoder().raw_decode(result.output[result.output.index("{") :])
+    coverage_by_kind = {a["kind"]: a["coverage"] for a in doc["agents"]}
+    assert coverage_by_kind == {"claude-code": "complete", "cursor": "partial"}
+
+    text_result = CliRunner().invoke(scan_main, ["endpoint"])
+    assert text_result.exit_code == 0, text_result.output
+    assert "Claude Code" in text_result.output
+    assert "Cursor" in text_result.output
+
+    agents = discover_agents(DiscoveryContext(source="installed"))
+    assert {a.kind_id for a in agents} == {"claude-code", "cursor"}
+
+    for agent in agents:
+        graph = build_agent_graph(agent)
+        for node in graph.nodes.values():
+            if node.kind == "plugin" and node.ref is not None:
+                assert "enabled" not in (node.ref.extra or {})
+        agent_nodes = [n for n in graph.nodes.values() if n.kind == "agent"]
+        assert len(agent_nodes) == 1
+        assert agent_nodes[0].key.startswith("claude-code/agents/x.md#"), (
+            agent.kind_id,
+            agent_nodes[0].key,
+        )
+
+
+# --- Codex as the third agent kind (plan 043 Task 12) ----------------------
+#
+# Cross-layer by construction: each of these fails if discovery, composition,
+# the registry, posture, the renderer, or the emitter regresses.
+
+
+def _codex_home(tmp_path: Path, *, disabled_plugin: bool = False) -> Path:
+    """A `$CODEX_HOME` with two cached bundles, one optionally disabled."""
+    root = tmp_path / "codex-home"
+    root.mkdir()
+    config = [
+        "[marketplaces.mkt]",
+        'source_type = "git"',
+        'source = "https://example.test/mkt.git"',
+        "",
+        '[plugins."alpha@mkt"]',
+        "enabled = true",
+        "",
+        '[plugins."beta@mkt"]',
+        f"enabled = {'false' if disabled_plugin else 'true'}",
+    ]
+    (root / "config.toml").write_text("\n".join(config) + "\n", encoding="utf-8")
+    for name in ("alpha", "beta"):
+        d = root / "plugins" / "cache" / "mkt" / name / "1.0.0" / ".codex-plugin"
+        d.mkdir(parents=True)
+        (d / "plugin.json").write_text(
+            json.dumps({"name": name, "version": "1.0.0"}), encoding="utf-8"
+        )
+    return root
+
+
+def _codex_project(tmp_path: Path) -> Path:
+    project = tmp_path / "proj"
+    (project / ".codex" / "skills" / "demo").mkdir(parents=True)
+    (project / ".codex" / "skills" / "demo" / "SKILL.md").write_text(
+        "---\nname: demo\n---\nProject skill.\n", encoding="utf-8"
+    )
+    (project / ".codex" / "config.toml").write_text(
+        '[mcp_servers.proj_svc]\ncommand = "true"\n', encoding="utf-8"
+    )
+    return project
+
+
+def test_e2e_declared_three_kinds_one_repo(tmp_path):
+    """(a) One tree declaring all three kinds emits three BOMs, each labelled
+    with its own `openaca:agent_kind`."""
+    from tools.bom_cli import main as bom_main
+
+    (tmp_path / ".claude" / "skills" / "s").mkdir(parents=True)
+    (tmp_path / ".claude" / "skills" / "s" / "SKILL.md").write_text(
+        "---\nname: s\n---\nX\n", encoding="utf-8"
+    )
+    (tmp_path / ".cursor").mkdir()
+    (tmp_path / ".cursor" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"c": {"command": "true"}}}), encoding="utf-8"
+    )
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "hooks.json").write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "x"}]}]}}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "boms"
+
+    result = CliRunner().invoke(
+        bom_main, ["repo", "--target", str(tmp_path), "--output-dir", str(out)]
+    )
+
+    assert result.exit_code == 0, result.output
+    # One document per kind, the kind carried by the filename. `*.cdx.json`
+    # only: the sibling `.openaca-bom-manifest.json` is a list, not a BOM.
+    kinds = {p.name.removesuffix(".cdx.json") for p in out.glob("*.cdx.json")}
+
+    assert kinds == {"claude-code", "cursor", "codex"}
+    # Each document is a real CycloneDX BOM, not an empty placeholder.
+    for path in out.glob("*.cdx.json"):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        assert doc["bomFormat"] == "CycloneDX"
+
+
+def test_e2e_codex_endpoint_counts_disabled_plugins_correctly(tmp_path):
+    """(b) Real discovery proves Task 9's count fix at all three sites: the
+    rendered stats line, the BOM's `source_unit_count`, and the tree header.
+    None of them can be exercised before the kind is registered."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path, disabled_plugin=True)
+    project = _codex_project(tmp_path)
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "endpoint",
+            "--kind",
+            "codex",
+            "--config-dir",
+            str(root),
+            "--project",
+            str(project),
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    # A `detected config_dir=...` preamble precedes the JSON document, and
+    # human-readable output follows it, so decode just the first object.
+    payload, _end = json.JSONDecoder().raw_decode(result.output[result.output.index("{") :])
+    assert payload["stats"]["units"] == 1, "one of two plugins is disabled"
+    assert payload["stats"]["unit"] == "active plugin"
+
+
+def test_e2e_codex_endpoint_renders_disabled_plugins_in_the_tree(tmp_path):
+    """(b, continued) The tree header must not call a disabled plugin active,
+    while still showing it — a disabled plugin is installed."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path, disabled_plugin=True)
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "codex", "--config-dir", str(root)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "2 plugins (1 disabled)" in result.output
+    assert "2 active plugins" not in result.output
+    assert "alpha" in result.output and "beta" in result.output
+
+
+def test_e2e_codex_endpoint_composes_the_project_layer(tmp_path):
+    """(b, continued) `--project` reaches both project surfaces — once the
+    directory is trusted. Codex ignores a project's config until then, so the
+    fixture has to record trust rather than rely on it being layered
+    unconditionally."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path)
+    project = _codex_project(tmp_path)
+    (root / "config.toml").write_text(
+        (root / "config.toml").read_text(encoding="utf-8")
+        + f'\n[projects."{project.resolve()}"]\ntrust_level = "trusted"\n',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "endpoint",
+            "--kind",
+            "codex",
+            "--config-dir",
+            str(root),
+            "--project",
+            str(project),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "demo" in result.output, "project skill"
+    assert "proj_svc" in result.output, "project MCP server"
+
+
+def test_e2e_codex_config_dir_is_accepted_unlike_cursor(tmp_path):
+    """ADR-0056 against ADR-0054, through the actual CLI guard."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path)
+
+    accepted = CliRunner().invoke(
+        scan_main, ["endpoint", "--kind", "codex", "--config-dir", str(root)]
+    )
+    refused = CliRunner().invoke(
+        scan_main, ["endpoint", "--kind", "cursor", "--config-dir", str(root)]
+    )
+
+    assert accepted.exit_code == 0, accepted.output
+    assert refused.exit_code != 0
+
+
+def _codex_home_with_approvals(tmp_path, **kwargs):
+    root = _codex_home(tmp_path, **kwargs)
+    (root / "rules").mkdir()
+    (root / "rules" / "default.rules").write_text(
+        'prefix_rule(pattern=["git", "commit"], decision="allow")\n', encoding="utf-8"
+    )
+    (root / "config.toml").write_text(
+        (root / "config.toml").read_text(encoding="utf-8")
+        + '\n[projects."/home/u/repo"]\ntrust_level = "trusted"\n',
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_e2e_codex_remote_sync_payload_is_acceptable_to_the_hosted_schema(tmp_path):
+    """(c) `remote sync endpoint` is the one command Tasks 5-11 never exercise
+    directly, and the goal names it.
+
+    Asserts the payload against the hosted request contract rather than by
+    grepping a JSON blob for substrings. The blob form passed while every real
+    upload was rejected: a `component`-scoped finding with no
+    `component_bom_ref` fails the hosted schema, and the request is atomic, so
+    one such finding dropped the agent's entire BOM. Codex's two approval
+    rules produce exactly that shape and are held back at the upload boundary
+    (`_UPLOAD_DEFERRED_RULES`) until the hosted side can model an approval —
+    the sibling test below proves they still fire locally."""
+    from tools.remote.collector import build_endpoint_dry_run_payloads
+
+    root = _codex_home_with_approvals(tmp_path, disabled_plugin=True)
+
+    payloads = build_endpoint_dry_run_payloads(config_dir=root, kind_id="codex", project=None)
+
+    assert len(payloads) == 1
+    payload = payloads[0]
+    properties = payload["bom"]["metadata"]["component"]["properties"]
+    assert {"name": "openaca:agent_kind", "value": "codex"} in properties
+    # The inventory the upload exists to carry, which a rejected request loses.
+    assert payload["bom"]["components"], "an accepted upload carries the agent's components"
+
+    for finding in payload["posture_findings"]:
+        if finding["scope"] == "component":
+            assert finding.get("component_bom_ref"), (
+                f"{finding['finding_id']} claims a component it cannot name — "
+                "the hosted schema rejects the whole request for this"
+            )
+
+    uploaded = {f["finding_id"] for f in payload["posture_findings"]}
+    # Codex's policy surfaces are not MCP-specific and it has no Anthropic
+    # settings, so neither rule may appear regardless of the deferral.
+    assert "openaca-posture-mcp-auto-approve" not in uploaded
+    assert "openaca-posture-api-endpoint-override" not in uploaded
+
+
+def test_e2e_codex_approval_posture_still_reports_locally(tmp_path):
+    """The other half of the deferral: held back from the upload, never from
+    the scan. If this fails, the upload boundary has leaked into the scanner
+    and the user has lost a finding rather than deferred publishing it."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home_with_approvals(tmp_path)
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "codex", "--config-dir", str(root), "--include-posture"],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    assert "openaca-posture-command-policy-allow" in result.output
+    assert "openaca-posture-project-trust" in result.output
+
+
+def test_e2e_codex_disabled_mcp_is_inventoried_but_not_an_active_exposure(tmp_path):
+    """A disabled MCP server is still installed, so it is inventoried — but it
+    is not running, so an active-exposure rule must not fire on it."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path)
+    (root / "config.toml").write_text(
+        (root / "config.toml").read_text(encoding="utf-8")
+        + '\n[mcp_servers.off_remote]\nurl = "http://insecure.test/mcp/"\nenabled = false\n',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "codex", "--config-dir", str(root), "--include-posture"],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    # Remote MCP refs key by URL identity rather than the table name, so the
+    # host is what surfaces in the rendered inventory.
+    assert "insecure.test" in result.output, "a disabled server is still installed"
+    assert "openaca-posture-insecure-transport" not in result.output
+
+
+def test_e2e_codex_enabled_insecure_mcp_endpoint_fires_insecure_transport(tmp_path):
+    """Regression for a Codex review finding: the kind allowlists
+    `insecure_transport` but supplied neither posture-manifest collector, so
+    the rule always received an empty manifest list and could never fire.
+    An *enabled* http:// server, unlike the disabled one above, must be
+    reported."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path)
+    (root / "config.toml").write_text(
+        (root / "config.toml").read_text(encoding="utf-8")
+        + '\n[mcp_servers.on_remote]\nurl = "http://insecure.test/mcp/"\n',
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "codex", "--config-dir", str(root), "--include-posture"],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    assert "openaca-posture-insecure-transport" in result.output
+
+
+def test_e2e_codex_declared_insecure_mcp_fires_insecure_transport(tmp_path):
+    """The declared (repo-mode) side of the same collector wiring: a project
+    `.codex/config.toml` with an http:// server must be reported too."""
+    from tools.scan import main as scan_main
+
+    project = _codex_project(tmp_path)
+    (project / ".codex" / "config.toml").write_text(
+        '[mcp_servers.remote]\nurl = "http://insecure.test/mcp/"\n', encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["repo", "--target", str(project), "--include-posture", "--fail-on", "none"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "openaca-posture-insecure-transport" in result.output
+
+
+def test_e2e_codex_project_trust_from_profile_only_is_still_reported(tmp_path):
+    """Regression for a Codex review finding: `codex -p <name>` layers
+    `<root>/<name>.config.toml` over the base config, and it carries the same
+    `[projects.*]` schema — composition already unions every profile for MCP
+    servers (`_seed_codex_profile_mcp_servers`) for exactly this reason. A
+    directory marked trusted only in a profile file must still surface."""
+    from tools.scan import main as scan_main
+
+    root = _codex_home(tmp_path)
+    (root / "work.config.toml").write_text(
+        '[projects."/home/u/profile-only-repo"]\ntrust_level = "trusted"\n', encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "codex", "--config-dir", str(root), "--include-posture"],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    assert "openaca-posture-project-trust" in result.output
+    assert "profile-only-repo" in result.output

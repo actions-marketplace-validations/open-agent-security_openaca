@@ -25,7 +25,9 @@ def test_direct_mcp_ref_carries_output_metadata():
     assert len(refs) == 1
     ref = refs[0]
     assert ref.extra["component_type"] == "mcp_server"
-    assert ref.extra["runtime_hosts"] == ["claude-code"]
+    # The parser no longer names the runtime: which agent loads this file is a
+    # property of the agent that read it (ADR-0044).
+    assert "runtime_hosts" not in ref.extra
     assert ref.extra["declared_by"] == {"kind": "manifest", "path": ".mcp.json"}
 
 
@@ -637,6 +639,15 @@ def test_uv_tool_run_dispatches_as_uvx():
     assert refs[0].purl == "pkg:pypi/weather-mcp@0.5.0"
 
 
+def test_bun_x_dispatches_as_bunx():
+    # `bun x <pkg>` is the spaced alias of `bunx <pkg>` and must yield the same
+    # npm coordinate, not fall through to `mcp-stdio/binary:bun`.
+    servers = {"y": {"command": "bun", "args": ["x", "@scope/server@1.2.3"]}}
+    refs = parse_mcp_servers(servers, source_manifest="fake.json")
+    assert len(refs) == 1
+    assert refs[0].purl == "pkg:npm/%40scope/server@1.2.3"
+
+
 def test_disabled_server_is_skipped():
     servers = {
         "off": {
@@ -667,7 +678,7 @@ def test_vscode_servers_root_key(tmp_path):
     assert len(refs) == 1
     assert refs[0].purl == "pkg:npm/%40scope/server@1.2.3"
     assert refs[0].source_locator == "$.servers.git"
-    assert refs[0].extra["runtime_hosts"] == []
+    assert "runtime_hosts" not in refs[0].extra
 
 
 def test_top_level_array_does_not_raise(tmp_path):
@@ -711,6 +722,14 @@ def test_non_string_args_are_dropped():
     refs = parse_mcp_servers(servers, source_manifest="fake.json")
     assert len(refs) == 1
     assert refs[0].purl == "pkg:npm/%40scope/server@1.0.0"
+
+
+@pytest.mark.parametrize("args", [{}, ""])
+def test_strict_parse_rejects_falsy_non_array_args(args):
+    with pytest.raises(ValueError, match="args must be an array"):
+        parse_mcp_servers(
+            {"x": {"command": "npx", "args": args}}, source_manifest="fake.json", strict=True
+        )
 
 
 def test_uv_absolute_path_tool_run_dispatches_as_uvx():
@@ -857,7 +876,7 @@ def test_parse_flat_shape_has_no_runtime_host(tmp_path):
 
     assert len(refs) == 1
     assert refs[0].purl == "pkg:npm/%40playwright/mcp@1.2.3"
-    assert refs[0].extra["runtime_hosts"] == []
+    assert "runtime_hosts" not in refs[0].extra
 
 
 def test_parse_flat_shape_multiple_servers(tmp_path):
@@ -933,3 +952,58 @@ def test_parse_flat_shape_rejects_empty_dict(tmp_path):
     path = tmp_path / ".mcp.json"
     path.write_text(json.dumps({}))
     assert parse(path) == []
+
+
+def test_bunx_pinned_emits_npm_purl():
+    # bunx is npm-equivalent; a pinned bunx launch must produce a versioned
+    # ComponentRef so match_coordinates() emits a purl for OSV lookup, not an
+    # unpinned package coordinate carrying the raw "@acme/server@1.0.0" spec.
+    servers = {"x": {"command": "bunx", "args": ["@acme/server@1.0.0"]}}
+    refs = parse_mcp_servers(servers, source_manifest="fake.json")
+    assert len(refs) == 1
+    ref = refs[0]
+    assert ref.ecosystem == "npm"
+    assert ref.name == "@acme/server"
+    assert ref.version == "1.0.0"
+    assert ref.purl == "pkg:npm/%40acme/server@1.0.0"
+
+
+def test_bunx_unpinned_emits_versionless_npm_ref():
+    servers = {"x": {"command": "bunx", "args": ["@acme/server"]}}
+    refs = parse_mcp_servers(servers, source_manifest="fake.json")
+    assert len(refs) == 1
+    ref = refs[0]
+    assert ref.ecosystem == "npm"
+    assert ref.name == "@acme/server"
+    assert ref.version is None
+    assert ref.purl == "pkg:npm/%40acme/server"
+
+
+def test_format_install_source_shell_quotes_spaced_args():
+    """_format_install_source must shell-quote args containing spaces so that
+    resolve_mcp_launch_dir can recover the original tokens via shlex.split."""
+    import shlex
+
+    from tools.parsers.mcp_json import parse_mcp_servers as _parse
+
+    servers = {"x": {"command": "node", "args": ["./my server/index.js"]}}
+    refs = _parse(servers, source_manifest="fake.json")
+    assert len(refs) == 1
+    install_source = refs[0].extra["install_source"]
+    # shlex.split must recover the original single-path token, not split on space.
+    assert shlex.split(install_source) == ["node", "./my server/index.js"]
+
+
+def test_vs_code_servers_block_no_longer_carries_runtime_hosts(tmp_path):
+    """A `servers` block used to be parsed with `runtime_hosts=[]` — "host cannot
+    be inferred from this file shape" — so it rendered `active_in: []`. Under the
+    agent model the file is in the scanning agent's composition, so `active_in`
+    comes from the agent instead. A stronger and correct claim: the agent, not
+    the file shape, decides."""
+    path = tmp_path / "mcp.json"
+    path.write_text('{"servers": {"gh": {"command": "npx", "args": ["@x/gh"]}}}', encoding="utf-8")
+
+    refs = parse(path)
+
+    assert refs
+    assert "runtime_hosts" not in (refs[0].extra or {})

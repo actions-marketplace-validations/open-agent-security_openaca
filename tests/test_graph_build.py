@@ -2,7 +2,116 @@ import json
 import os
 from pathlib import Path
 
-from tools.graph_build import build_graph
+import pytest
+
+from tools.graph_build import build_graph, build_manifest_name_index
+
+
+def test_manifest_name_index(tmp_path):
+    (tmp_path / "pkg-a").mkdir()
+    (tmp_path / "pkg-b").mkdir()
+    (tmp_path / "pkg-a" / "package.json").write_text('{"name": "@x/a"}')
+    (tmp_path / "pkg-b" / "pyproject.toml").write_text('[project]\nname = "b-tool"\n')
+    idx = build_manifest_name_index(tmp_path)
+    assert idx[("npm", "@x/a")] == (tmp_path / "pkg-a").resolve()
+    assert idx[("PyPI", "b-tool")] == (tmp_path / "pkg-b").resolve()
+
+
+def test_manifest_name_index_normalizes_pypi_names(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "pyproject.toml").write_text('[project]\nname = "My_MCP.tool"\n')
+    idx = build_manifest_name_index(tmp_path)
+    assert idx[("PyPI", "my-mcp-tool")] == (tmp_path / "pkg").resolve()
+
+
+def _find_packages(g):
+    return [n for n in g.nodes.values() if n.kind == "package"]
+
+
+def test_mcp_npx_self_launch_reparents_root_deps(tmp_path):
+    # DesktopCommander shape: a subdir plugin declares an MCP server launched via
+    # `npx <root-package-name>`; the root package.json declares the deps. After
+    # ADR-0039 resolution those deps hang off the mcp_server node (re-parented
+    # from target), are agent-dependency, and the single-parent invariant holds.
+    plugin_dir = tmp_path / "plugins" / "claude" / ".claude-plugin"
+    plugin_dir.mkdir(parents=True)
+    plugin_dir.joinpath("plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "desktop-commander",
+                "mcpServers": {
+                    "desktop-commander": {
+                        "command": "npx",
+                        "args": ["-y", "@acme/desktop-commander@latest"],
+                    }
+                },
+            }
+        )
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/desktop-commander",
+                "version": "1.0.0",
+                "dependencies": {"left-pad": "1.0.0"},
+            }
+        )
+    )
+    g = build_graph(tmp_path, mode="repo")
+    g.validate()  # no double-parent
+    pkgs = [n for n in _find_packages(g) if n.ref and n.ref.name == "left-pad"]
+    assert pkgs, "root dep should be present"
+    parent_of = g._parent_of()
+    for pkg in pkgs:
+        assert g.nodes[parent_of[pkg.key]].kind == "mcp_server"
+        assert g.scope_of(pkg) == "agent-dependency"
+
+
+def test_mcp_dependency_lockfile_shape_failures_are_reported(tmp_path):
+    plugin_dir = tmp_path / "plugins" / "claude" / ".claude-plugin"
+    plugin_dir.mkdir(parents=True)
+    plugin_dir.joinpath("plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "desktop-commander",
+                "mcpServers": {
+                    "desktop-commander": {
+                        "command": "npx",
+                        "args": ["-y", "@acme/desktop-commander@latest"],
+                    }
+                },
+            }
+        )
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "@acme/desktop-commander", "version": "1.0.0"})
+    )
+    (tmp_path / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": []}))
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="repo", warnings=warnings)
+
+    assert any("package-lock.json" in warning for warning in warnings), warnings
+
+
+def test_mcp_remote_url_attaches_no_deps(tmp_path):
+    plugin_dir = tmp_path / "plugins" / "claude" / ".claude-plugin"
+    plugin_dir.mkdir(parents=True)
+    plugin_dir.joinpath("plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "remote-thing",
+                "mcpServers": {"remote-thing": {"url": "https://mcp.example.com/mcp"}},
+            }
+        )
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "@acme/whatever", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    g = build_graph(tmp_path, mode="repo")
+    g.validate()
+    mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    assert g.children_of(mcp) == []
 
 
 def test_bare_repo_package_is_software_dependency(tmp_path):
@@ -31,6 +140,21 @@ def test_claude_skills_layout(tmp_path):
     pkg = next(n for n in g.nodes.values() if n.kind == "package")
     assert g.scope_of(pkg) == "agent-dependency"
     assert [n.kind for n in g.lineage(pkg)] == ["package", "skill", "target"]
+    skill = next(n for n in g.nodes.values() if n.kind == "skill")
+    assert skill.ref is not None
+    assert skill.ref.component_identity is None
+
+
+@pytest.mark.parametrize("content", ["---\nname: bad\n", "---\nname: ]\n---\nbody\n"])
+def test_malformed_skill_manifest_is_reported(tmp_path, content):
+    skill_dir = tmp_path / "skills" / "bad"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(content)
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any("SKILL.md" in warning for warning in warnings), warnings
 
 
 def test_plugin_bundled_skill_layout(tmp_path):
@@ -105,6 +229,22 @@ def _seed_endpoint_fixture(tmp_path):
     return install_root, project_root
 
 
+def test_endpoint_plugin_private_skill_uses_marketplace_namespace(tmp_path):
+    install_root, project_root = _seed_endpoint_fixture(tmp_path)
+
+    graph = build_graph(install_root, mode="endpoint", project_root=project_root)
+
+    plugin = next(node for node in graph.nodes.values() if node.kind == "plugin")
+    skill = next(node for node in graph.nodes.values() if node.kind == "skill")
+    remote_mcp = next(node for node in graph.nodes.values() if node.kind == "mcp_server")
+    assert plugin.ref is not None
+    assert skill.ref is not None
+    assert remote_mcp.ref is not None
+    assert plugin.ref.component_identity == "plugin/mp/demo"
+    assert skill.ref.component_identity == "skill/plugin/mp/demo/deploy"
+    assert remote_mcp.ref.component_identity == "mcp-remote/mcp.example.com/sse"
+
+
 def test_endpoint_active_plugin_chain(tmp_path):
     install_root, project_root = _seed_endpoint_fixture(tmp_path)
     g = build_graph(install_root, mode="endpoint", project_root=project_root)
@@ -117,6 +257,212 @@ def test_endpoint_remote_mcp_is_direct_child_of_target(tmp_path):
     g = build_graph(install_root, mode="endpoint", project_root=project_root)
     mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
     assert [n.kind for n in g.lineage(mcp)] == ["mcp_server", "target"]
+
+
+def test_endpoint_project_mcp_npx_self_match_resolves_under_project_root(tmp_path):
+    # ADR-0039 (name-match, endpoint): a project-scope MCP that npx-launches the
+    # project's own published package resolves to the PROJECT manifest (not
+    # install_root), so its deps attach under the MCP node. Exercises the
+    # project_root scan_root path with the name-match contract.
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    project_root = tmp_path / "project"
+    cdir = project_root / ".claude"
+    cdir.mkdir(parents=True)
+    (cdir / "settings.json").write_text(
+        json.dumps(
+            {"mcpServers": {"proj-mcp": {"command": "npx", "args": ["-y", "@proj/mcp@latest"]}}}
+        )
+    )
+    (project_root / "package.json").write_text(
+        json.dumps({"name": "@proj/mcp", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    pkgs = [c for c in g.children_of(mcp) if c.kind == "package"]
+    assert any("left-pad" in (p.key or "") for p in pkgs), [p.key for p in pkgs]
+
+
+def test_endpoint_mcp_dependency_manifest_shape_failure_is_reported(tmp_path):
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / "package.json").write_text(
+        json.dumps({"name": "@proj/mcp", "dependencies": []})
+    )
+    cdir = project_root / ".claude"
+    cdir.mkdir()
+    (cdir / "settings.json").write_text(
+        json.dumps({"mcpServers": {"proj-mcp": {"command": "npx", "args": ["@proj/mcp"]}}})
+    )
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", project_root=project_root, warnings=warnings)
+
+    assert any("package.json" in warning for warning in warnings), warnings
+
+
+def test_endpoint_project_mcp_local_path_attaches_nothing(tmp_path):
+    # Phase-1 boundary: a local-path MCP launch is NOT resolved (deferred to
+    # Phase 2 cache resolution), so no deps attach — declining beats guessing.
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    project_root = tmp_path / "project"
+    cdir = project_root / ".claude"
+    cdir.mkdir(parents=True)
+    (cdir / "settings.json").write_text(
+        json.dumps(
+            {"mcpServers": {"local-mcp": {"command": "node", "args": ["./server/index.js"]}}}
+        )
+    )
+    server_dir = project_root / "server"
+    server_dir.mkdir()
+    (server_dir / "index.js").write_text("//")
+    (server_dir / "package.json").write_text(
+        json.dumps({"name": "proj", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    assert [c for c in g.children_of(mcp) if c.kind == "package"] == []
+
+
+def test_endpoint_project_mcp_name_match_uses_project_manifest(tmp_path):
+    # Finding 3: project_root package.json name must be in the name index so a
+    # project-scoped MCP declaring `npx @acme/server` resolves to local deps.
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / "package.json").write_text(
+        json.dumps({"name": "@acme/server", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    cdir = project_root / ".claude"
+    cdir.mkdir()
+    (cdir / "settings.json").write_text(
+        json.dumps({"mcpServers": {"acme": {"command": "npx", "args": ["@acme/server"]}}})
+    )
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    pkgs = [c for c in g.children_of(mcp) if c.kind == "package"]
+    assert any("left-pad" in (p.key or "") for p in pkgs), [p.key for p in pkgs]
+
+
+def test_endpoint_direct_mcp_does_not_match_cached_plugin_manifest(tmp_path):
+    # ADR-0039 endpoint review: a direct/external settings `npx @external/mcp`
+    # must NOT name-match an unrelated installed plugin under plugins/cache/ with
+    # the same name and attach its deps (false advisories). The cache subtree is
+    # excluded from the name index.
+    install_root = tmp_path / "claude"
+    (install_root / "plugins" / "cache" / "some-plugin" / "1.0.0").mkdir(parents=True)
+    (install_root / "settings.json").write_text(
+        json.dumps(
+            {"mcpServers": {"ext": {"command": "npx", "args": ["-y", "@external/mcp@latest"]}}}
+        )
+    )
+    (install_root / "plugins" / "cache" / "some-plugin" / "1.0.0" / "package.json").write_text(
+        json.dumps({"name": "@external/mcp", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    ext = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    assert [c for c in g.children_of(ext) if c.kind == "package"] == []
+
+
+def test_endpoint_direct_mcp_does_not_match_root_cache_install(tmp_path):
+    # P2 fix (Codex): the existing filter only excluded `plugins/cache/...`.
+    # Endpoint installs also use `cache/<plugin>/<version>/...` (the installPath
+    # written to installed_plugins.json). A direct `npx <pkg>` MCP must NOT
+    # name-match a cached plugin at that root-level cache path.
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "@external" / "mcp" / "1.0.0"
+    install_path.mkdir(parents=True)
+    (install_path / "package.json").write_text(
+        json.dumps({"name": "@external/mcp", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    (install_root / "settings.json").write_text(
+        json.dumps(
+            {"mcpServers": {"ext": {"command": "npx", "args": ["-y", "@external/mcp@latest"]}}}
+        )
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    ext = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    assert [c for c in g.children_of(ext) if c.kind == "package"] == []
+
+
+def test_endpoint_mcp_does_not_match_gitignored_project_manifest(tmp_path):
+    # P2 fix (Codex): build_manifest_name_index was called with
+    # include_gitignored=True for project_root in endpoint mode, disabling
+    # .gitignore filtering. A direct `npx <pkg>` MCP must NOT resolve to a
+    # project-root package.json that is gitignored.
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text(
+        json.dumps({"mcpServers": {"ext": {"command": "npx", "args": ["-y", "my-pkg"]}}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+    project_root = tmp_path / "project"
+    ignored_dir = project_root / "ignored"
+    ignored_dir.mkdir(parents=True)
+    (ignored_dir / "package.json").write_text(
+        json.dumps({"name": "my-pkg", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    # Gitignore the dir so the manifest must be excluded from the name index.
+    (project_root / ".gitignore").write_text("ignored/\n")
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    ext = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    assert [c for c in g.children_of(ext) if c.kind == "package"] == []
+
+
+def test_endpoint_project_mcp_does_not_attach_gitignored_deps(tmp_path):
+    # P2 fix (Codex): _attach_mcp_launch_deps used include_gitignored=True
+    # (endpoint-wide) even for project-scoped MCPs. A .claude/settings.json MCP
+    # launching a local path in a gitignored dir must NOT attach that dir's deps.
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    project_root = tmp_path / "project"
+    ignored_dir = project_root / "ignored"
+    ignored_dir.mkdir(parents=True)
+    (ignored_dir / "server.js").write_text("// server")
+    (ignored_dir / "package.json").write_text(
+        json.dumps({"name": "my-server", "dependencies": {"left-pad": "1.0.0"}})
+    )
+    (project_root / ".gitignore").write_text("ignored/\n")
+    claude_dir = project_root / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"mcpServers": {"local": {"command": "node", "args": ["./ignored/server.js"]}}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    g.validate()
+    mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
+    assert [c for c in g.children_of(mcp) if c.kind == "package"] == []
 
 
 def test_repo_plugin_root_with_own_dep_manifest(tmp_path):
@@ -501,6 +847,28 @@ def test_repo_plugin_bundled_mcp_and_hooks_are_plugin_children(tmp_path):
     assert [n.kind for n in g.lineage(mcp)] == ["mcp_server", "plugin", "target"]
 
 
+def test_repo_plugin_inline_hook_source_manifest_points_at_real_manifest(tmp_path):
+    """Claude-Code control for the Cursor regression: an inline `hooks` block
+    in plugin.json must stamp the hook ref's `source_manifest` with the SAME
+    manifest path that was actually read, not a hardcoded literal."""
+    manifest = tmp_path / ".claude-plugin" / "plugin.json"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "version": "1",
+                "hooks": {"PreToolUse": [{"type": "command", "command": "echo hi"}]},
+            }
+        )
+    )
+    g = build_graph(tmp_path, mode="repo")
+    hook = next(n for n in g.nodes.values() if n.kind == "hook")
+    assert hook.ref is not None
+    assert Path(hook.ref.source_manifest).resolve() == manifest.resolve()
+    assert Path(hook.ref.source_manifest).is_file()
+
+
 def test_endpoint_plugin_bundled_mcp_is_plugin_child(tmp_path):
     install_root = tmp_path / "claude"
     install_root.mkdir()
@@ -529,6 +897,39 @@ def test_endpoint_plugin_bundled_mcp_is_plugin_child(tmp_path):
     g = build_graph(install_root, mode="endpoint", project_root=project_root)
     mcp = next(n for n in g.nodes.values() if n.kind == "mcp_server")
     assert [n.kind for n in g.lineage(mcp)] == ["mcp_server", "plugin", "target"]
+
+
+def test_endpoint_plugin_agent_frontmatter_mcp_is_agent_child(tmp_path):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    (install_path / ".claude-plugin").mkdir(parents=True)
+    (install_path / ".claude-plugin" / "plugin.json").write_text('{"name":"plugin"}')
+    agents_dir = install_path / "agents"
+    agents_dir.mkdir()
+    (agents_dir / "agent.md").write_text(
+        "---\nmcpServers:\n  tool:\n    command: npx\n"
+        "    args: ['@acme/tool@1.0.0']\n---\n# Agent\n"
+    )
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    g = build_graph(install_root, mode="endpoint")
+
+    mcp = next(node for node in g.nodes.values() if node.kind == "mcp_server")
+    assert [node.kind for node in g.lineage(mcp)] == ["mcp_server", "agent", "plugin", "target"]
 
 
 def test_repo_plugin_bundled_skill_not_double_created_by_surface_walk(tmp_path):
@@ -813,6 +1214,27 @@ def test_endpoint_direct_agent_frontmatter_mcp_is_child_of_agent_not_target(tmp_
     assert any(n.kind == "mcp_server" for n in children_of_agent)
 
 
+@pytest.mark.parametrize(
+    "frontmatter",
+    ["mcpServers: invalid", "hooks: invalid", "field: ]"],
+)
+def test_endpoint_direct_agent_malformed_frontmatter_is_reported(tmp_path, frontmatter):
+    install_root = tmp_path / "claude"
+    agents_dir = install_root / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "agent.md").write_text(f"---\n{frontmatter}\n---\n# Agent\n")
+    (install_root / "settings.json").write_text("{}")
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any("agent definition" in warning for warning in warnings), warnings
+
+
 # --- Stage 4 second Codex review fixes ---
 
 
@@ -833,6 +1255,338 @@ def test_endpoint_plugin_warnings_propagated_from_build_graph(tmp_path):
     assert any("installed_plugins.json" in w for w in warnings), (
         f"expected a warning about malformed installed_plugins.json, got: {warnings}"
     )
+
+
+def test_endpoint_malformed_lockfile_lowers_coverage(tmp_path):
+    """A malformed installed_plugins.json drops the ENTIRE plugin map, so the
+    warning `_load_plugins_map` records must survive as a coverage gap
+    (`graph.warnings.gaps`) all the way through `_seed_endpoint`'s merge —
+    not just as a plain note in `warnings`, which `_component_gap_count`
+    ignores and would let the BOM report `composition_coverage=complete`
+    despite dropping every installed plugin."""
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    plugins_dir = install_root / "plugins"
+    plugins_dir.mkdir()
+    (plugins_dir / "installed_plugins.json").write_text("this is not valid json{{{{")
+
+    g = build_graph(install_root, mode="endpoint")
+    assert any("installed_plugins.json" in gap for gap in g.warnings.gaps), (
+        f"expected the malformed lockfile to be recorded as a coverage gap, got: {g.warnings.gaps}"
+    )
+
+
+def test_endpoint_enabled_plugins_require_an_install_lockfile(tmp_path):
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any("installed_plugins.json" in warning for warning in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"source": "git", "url": " "},
+        {"source": "git"},
+        "not-an-object",
+    ],
+)
+def test_endpoint_invalid_marketplace_source_is_reported(tmp_path, source):
+    install_path = tmp_path / "cache" / "plugin" / "1.0"
+    install_path.mkdir(parents=True)
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {"plugin@internal": True},
+                "extraKnownMarketplaces": {"internal": {"source": source}},
+            }
+        )
+    )
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@internal": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any("marketplace source" in warning for warning in warnings), warnings
+
+
+def test_endpoint_malformed_settings_hooks_are_reported(tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps({"hooks": {"PreToolUse": "not-an-array"}}))
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any("settings hook" in warning for warning in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    "enabled_plugins",
+    [[], "plugin@marketplace", {"plugin@marketplace": 1}, {"plugin": True}],
+)
+def test_endpoint_malformed_enabled_plugins_are_reported(tmp_path, enabled_plugins):
+    (tmp_path / "settings.json").write_text(json.dumps({"enabledPlugins": enabled_plugins}))
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any("enabledPlugins" in warning for warning in warnings), warnings
+
+
+def test_endpoint_partially_malformed_plugin_install_entries_are_reported(tmp_path):
+    install_path = tmp_path / "cache" / "plugin" / "1.0"
+    install_path.mkdir(parents=True)
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        "malformed-entry",
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)},
+                    ]
+                }
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any("invalid install entry" in warning for warning in warnings), warnings
+
+
+def test_endpoint_plugin_missing_manifest_is_reported(tmp_path):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    install_path.mkdir(parents=True)
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any("plugin.json" in warning for warning in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents"),
+    [
+        ("package-lock.json", '{"lockfileVersion": 3, "packages": []}'),
+        ("package-lock.json", '{"lockfileVersion": 1, "dependencies": {}}'),
+        ("bun.lock", '{"packages": []}'),
+        ("uv.lock", "version = 1\npackage = {}"),
+        ("package.json", '{"dependencies": []}'),
+        ("pyproject.toml", "[project]\ndependencies = {}"),
+    ],
+)
+def test_endpoint_plugin_dependency_parse_failures_are_reported(tmp_path, filename, contents):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    install_path.mkdir(parents=True)
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+    (install_path / filename).write_text(contents)
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any(filename in warning for warning in warnings), warnings
+
+
+def test_endpoint_standalone_mcp_shape_failures_are_reported(tmp_path):
+    (tmp_path / "settings.json").write_text("{}")
+    (tmp_path / "plugins").mkdir()
+    (tmp_path / "plugins" / "installed_plugins.json").write_text('{"plugins": {}}')
+    (tmp_path / ".mcp.json").write_text('{"mcpServers": []}')
+
+    warnings: list[str] = []
+    build_graph(tmp_path, mode="endpoint", warnings=warnings)
+
+    assert any(".mcp.json" in warning for warning in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "contents"),
+    [
+        (".mcp.json", '{"mcpServers": []}'),
+        ("hooks/hooks.json", '{"hooks": []}'),
+    ],
+)
+def test_endpoint_plugin_surface_parse_failures_are_reported(tmp_path, relative_path, contents):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    (install_path / ".claude-plugin").mkdir(parents=True)
+    (install_path / ".claude-plugin" / "plugin.json").write_text('{"name": "plugin"}')
+    (install_root / "settings.json").parent.mkdir(parents=True, exist_ok=True)
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+    malformed = install_path / relative_path
+    malformed.parent.mkdir(parents=True, exist_ok=True)
+    malformed.write_text(contents)
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any(relative_path in warning for warning in warnings), warnings
+
+
+@pytest.mark.parametrize("field", ["mcpServers", "hooks"])
+def test_endpoint_plugin_inline_surface_shape_failures_are_reported(tmp_path, field):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    (install_path / ".claude-plugin").mkdir(parents=True)
+    (install_path / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "plugin", field: []})
+    )
+    (install_root / "settings.json").parent.mkdir(parents=True, exist_ok=True)
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any("plugin.json" in warning for warning in warnings), warnings
+
+
+def test_endpoint_plugin_missing_referenced_mcp_is_reported(tmp_path):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    (install_path / ".claude-plugin").mkdir(parents=True)
+    (install_path / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "plugin", "mcpServers": "missing-mcp.json"})
+    )
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any("missing-mcp.json" in warning for warning in warnings), warnings
+
+
+@pytest.mark.parametrize(
+    ("plugin_data", "expected_warning"),
+    [
+        ({"name": "plugin", "hooks": "missing-hooks.json"}, "missing-hooks.json"),
+        ({"name": "plugin", "hooks": {"PreToolUse": "not-an-array"}}, "plugin hook"),
+        ({"name": "plugin", "dependencies": {"helper": "1"}}, "dependencies"),
+        ({"name": "plugin", "skills": "missing-skills"}, "skills"),
+        ({"name": "plugin", "commands": "missing-commands"}, "commands"),
+        ({"name": "plugin", "agents": "missing-agents"}, "agents"),
+        ({"name": "plugin", "skills": []}, "skills"),
+    ],
+)
+def test_endpoint_plugin_malformed_declared_surface_is_reported(
+    tmp_path, plugin_data, expected_warning
+):
+    install_root = tmp_path / "claude"
+    install_path = install_root / "cache" / "plugin" / "1.0"
+    (install_path / ".claude-plugin").mkdir(parents=True)
+    (install_path / ".claude-plugin" / "plugin.json").write_text(json.dumps(plugin_data))
+    (install_root / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"plugin@marketplace": True}})
+    )
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "plugin@marketplace": [
+                        {"scope": "user", "version": "1.0", "installPath": str(install_path)}
+                    ]
+                }
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    build_graph(install_root, mode="endpoint", warnings=warnings)
+
+    assert any(expected_warning in warning for warning in warnings), warnings
 
 
 def test_endpoint_direct_skill_source_provenance_stamped(tmp_path):
@@ -919,6 +1673,144 @@ def test_endpoint_project_skill_symlink_followed(tmp_path):
     )
 
 
+def test_endpoint_direct_skill_symlink_followed(tmp_path):
+    """Install-root skills at <install-root>/skills/<name> that are symlinks to
+    another directory must be discovered in endpoint mode.
+
+    `_add_direct_endpoint_skills` walks `skills_dir` via
+    `_iter_skill_subdirs_following_symlinks`, which follows symlinked
+    directory entries (unlike `Path.rglob`/`Path.walk`, which default to
+    `follow_symlinks=False` and exclude a symlinked entry from the walk
+    entirely -- verified against CPython's own os.walk/pathlib source). A
+    symlinked skill directly under `skills/` must be discovered.
+    """
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+
+    real_skill_dir = tmp_path / "skills-store" / "aws-api"
+    real_skill_dir.mkdir(parents=True)
+    (real_skill_dir / "SKILL.md").write_text("---\nname: aws-api\ndescription: d\n---\nrun\n")
+    (real_skill_dir / "package.json").write_text(
+        '{"name":"aws-api","version":"1","dependencies":{"boto3":"1.34.0"}}'
+    )
+
+    skills_dir = install_root / "skills"
+    skills_dir.mkdir()
+    os.symlink(real_skill_dir, skills_dir / "aws-api")
+
+    g = build_graph(install_root, mode="endpoint")
+    skill_nodes = [n for n in g.nodes.values() if n.kind == "skill"]
+    assert len(skill_nodes) == 1, (
+        f"Expected 1 skill node for symlinked install-root skill dir, got {len(skill_nodes)}"
+    )
+    pkg_nodes = [n for n in g.nodes.values() if n.kind == "package"]
+    assert len(pkg_nodes) == 1, (
+        "package.json inside symlinked skill dir must produce a package node"
+    )
+
+
+def test_endpoint_nested_skill_symlink_followed(tmp_path):
+    """A symlink nested below the top level of `skills/` (a real directory
+    containing a symlinked skill) must also be discovered.
+
+    `Path.rglob`/`Path.walk()` exclude a symlinked directory entry from
+    traversal at every depth, not just the first — the direct-child case is
+    the same underlying `follow_symlinks=False` default fixed for
+    `test_endpoint_direct_skill_symlink_followed`, so a symlink one level
+    deeper (`skills/team/aws-api -> ...`) hits it identically.
+    """
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+
+    real_skill_dir = tmp_path / "skills-store" / "aws-api"
+    real_skill_dir.mkdir(parents=True)
+    (real_skill_dir / "SKILL.md").write_text("---\nname: aws-api\ndescription: d\n---\nrun\n")
+    (real_skill_dir / "package.json").write_text(
+        '{"name":"aws-api","version":"1","dependencies":{"boto3":"1.34.0"}}'
+    )
+
+    team_dir = install_root / "skills" / "team"
+    team_dir.mkdir(parents=True)
+    os.symlink(real_skill_dir, team_dir / "aws-api")
+
+    g = build_graph(install_root, mode="endpoint")
+    skill_nodes = [n for n in g.nodes.values() if n.kind == "skill"]
+    assert len(skill_nodes) == 1, (
+        f"Expected 1 skill node for nested symlinked install-root skill dir, got {len(skill_nodes)}"
+    )
+    pkg_nodes = [n for n in g.nodes.values() if n.kind == "package"]
+    assert len(pkg_nodes) == 1, (
+        "package.json inside nested symlinked skill dir must produce a package node"
+    )
+
+
+def test_endpoint_skill_symlink_cycle_does_not_hang(tmp_path):
+    """A symlink cycle under `skills/` must terminate the walk, not loop
+    forever, while still discovering a real skill reached before the cycle."""
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+
+    skills_dir = install_root / "skills"
+    real_skill_dir = skills_dir / "aws-api"
+    real_skill_dir.mkdir(parents=True)
+    (real_skill_dir / "SKILL.md").write_text("---\nname: aws-api\ndescription: d\n---\nrun\n")
+    os.symlink(skills_dir, real_skill_dir / "loop")
+
+    g = build_graph(install_root, mode="endpoint")
+    skill_nodes = [n for n in g.nodes.values() if n.kind == "skill"]
+    assert len(skill_nodes) == 1, (
+        f"Expected 1 skill node with a symlink cycle present, got {len(skill_nodes)}"
+    )
+
+
+def test_endpoint_unreadable_skill_subdir_is_a_coverage_gap(tmp_path):
+    """A skill subdirectory the walk has already identified but cannot list
+    (permission denied) must lower composition coverage, not vanish silently.
+
+    `_iter_skill_subdirs_following_symlinks`'s `iterdir()` try/except used to
+    swallow the `PermissionError` with a bare `continue`; a scan of a real
+    endpoint hitting a locked-down directory would then report
+    `composition_coverage=complete` despite an unread subtree.
+    """
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    (install_root / "settings.json").write_text("{}")
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+
+    skills_dir = install_root / "skills"
+    locked_dir = skills_dir / "locked"
+    locked_dir.mkdir(parents=True)
+    (locked_dir / "SKILL.md").write_text("---\nname: locked\ndescription: d\n---\nrun\n")
+    os.chmod(locked_dir, 0o000)
+    try:
+        warnings: list[str] = []
+        g = build_graph(install_root, mode="endpoint", warnings=warnings)
+    finally:
+        os.chmod(locked_dir, 0o755)
+
+    if os.getuid() != 0:
+        assert any("could not list" in w and "locked" in w for w in warnings)
+        assert not any(n.kind == "skill" for n in g.nodes.values())
+
+
 def test_repo_bundled_plugin_dep_refs_are_component_nodes(tmp_path):
     """plugin.json 'dependencies' refs pass through _with_plugin_context (which
     stamps component_type='component') before the kind-guard, so they end up as
@@ -936,7 +1828,8 @@ def test_repo_bundled_plugin_dep_refs_are_component_nodes(tmp_path):
         f"Expected 1 'component' node for plugin-dep/helper-lib, got {len(component_nodes)}"
     )
     assert component_nodes[0].ref is not None
-    assert component_nodes[0].ref.component_identity == "plugin-dep/helper-lib"
+    assert component_nodes[0].ref.name == "helper-lib"
+    assert component_nodes[0].ref.component_identity is None
     assert [n.kind for n in g.lineage(component_nodes[0])] == ["component", "plugin", "target"]
 
 
@@ -1235,6 +2128,84 @@ def test_endpoint_non_string_version_entry_emits_warning(tmp_path):
     assert any("non-string version" in w for w in warnings), warnings
 
 
+def test_endpoint_enabled_plugin_missing_from_map_lowers_coverage(tmp_path):
+    """The whole plugin failed to compose — no node, no contents — so the
+    'missing from installed_plugins.json' warning must be a coverage gap
+    (`graph.warnings.gaps`), which is what `tools.scan._component_gap_count`
+    reads. A plain warning would let a BOM with a silently dropped plugin
+    report `complete`."""
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    settings = {"enabledPlugins": {"ghost@mp": True}}
+    (install_root / "settings.json").write_text(json.dumps(settings))
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 1, "plugins": {}})
+    )
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    assert any(
+        "ghost@mp enabled but missing from installed_plugins.json" in gap for gap in g.warnings.gaps
+    )
+
+
+def test_endpoint_non_string_version_entry_lowers_coverage(tmp_path):
+    """Same rationale as the sibling test above: a non-string version drops
+    the whole plugin, so it must count as a coverage gap."""
+    install_root = tmp_path / "claude"
+    install_root.mkdir()
+    install_path = install_root / "cache" / "demo" / "1.0.0"
+    install_path.mkdir(parents=True)
+    _skill_with_dep(install_path, "skills/deploy")
+    (install_root / "settings.json").write_text(json.dumps({"enabledPlugins": {"demo@mp": True}}))
+    (install_root / "plugins").mkdir()
+    (install_root / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "plugins": {
+                    "demo@mp": [{"scope": "user", "version": 123, "installPath": str(install_path)}]
+                },
+            }
+        )
+    )
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+
+    g = build_graph(install_root, mode="endpoint", project_root=project_root)
+    assert any("non-string version" in gap for gap in g.warnings.gaps)
+
+
+def test_repo_malformed_plugin_dependency_entry_lowers_coverage(tmp_path):
+    """A `dependencies[]` entry that is neither a string nor a `{name, version}`
+    object is dropped rather than emitted; that must count as a coverage gap
+    (Codex review, PR #179: `claude_plugin_root._parse_manifest_refs` recorded
+    this as a plain note, not a gap, so a BOM with a silently dropped
+    dependency reported `complete`)."""
+    (tmp_path / ".claude-plugin").mkdir()
+    (tmp_path / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "demo", "version": "1", "dependencies": [123]})
+    )
+    g = build_graph(tmp_path, mode="repo")
+    assert any(
+        "must be a dependency string or object with a string name" in gap for gap in g.warnings.gaps
+    )
+
+
+def test_repo_plugin_mcp_servers_referenced_file_missing_lowers_coverage(tmp_path):
+    """`mcpServers` naming a file that does not exist drops every server it
+    would have declared; that must count as a coverage gap, same rationale as
+    the malformed-dependency case above."""
+    (tmp_path / ".claude-plugin").mkdir()
+    (tmp_path / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "demo", "version": "1", "mcpServers": "./missing.json"})
+    )
+    g = build_graph(tmp_path, mode="repo")
+    assert any("referenced MCP manifest is unavailable" in gap for gap in g.warnings.gaps)
+
+
 # --- Codex PR #131 review fixes ---
 
 
@@ -1499,3 +2470,18 @@ def test_plugin_bundled_skill_does_not_look_up_skills_lock(tmp_path):
     skill = next(n for n in g.nodes.values() if n.kind == "skill")
     assert skill.ref is not None
     assert (skill.ref.extra or {}).get("source_provenance") is None
+
+
+def test_manifest_name_index_skips_node_modules(tmp_path):
+    # Finding 1: in endpoint mode include_gitignored=True causes the walk to
+    # descend into node_modules/. The index must never return those entries so
+    # an external `npx <pkg>` cannot resolve to an installed copy and be
+    # mis-attributed as a local self-launch.
+    node_mod = tmp_path / "node_modules" / "some-dep"
+    node_mod.mkdir(parents=True)
+    (node_mod / "package.json").write_text('{"name": "some-dep"}')
+    # Also add a legitimate first-party package to confirm it IS indexed.
+    (tmp_path / "package.json").write_text('{"name": "my-app"}')
+    idx = build_manifest_name_index(tmp_path, include_gitignored=True)
+    assert ("npm", "some-dep") not in idx, "node_modules entry must be excluded from name index"
+    assert ("npm", "my-app") in idx, "first-party root manifest must still be indexed"
