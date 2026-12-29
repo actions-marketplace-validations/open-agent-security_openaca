@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from tools.component_ref import ComponentRef
+from tools.identity import _skip_leading_uv_options
 
 NPM_PINNED_RE = re.compile(r"^(?P<name>(?:@[^/]+/)?[^@]+)@(?P<version>[^@\s]+)$")
 PYPI_PINNED_RE = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)==(?P<version>[A-Za-z0-9_.+-]+)$")
@@ -39,8 +40,14 @@ GITHUB_URL_RE = re.compile(
 LOCAL_MCP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Git object IDs are hex and case-insensitive, so an uppercase pin like
 # `@ABCDEF...` is still an immutable commit. Match both cases; the value is
-# lowercased before use so the PURL @version stays canonical.
+# lowercased before use so the PURL @version stays canonical. Devin plugin
+# pins (`devin_config`), Pi git refs (`pi_config`), and mutable git refs
+# (`immutability`) use this same pattern.
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+# major.minor.patch with an optional prerelease and build. Pi package
+# versions (`pi_config.is_exact_version`) and OpenCode plugin versions
+# (`opencode_config.exact_version`) use this same pattern.
+_EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 INTERPOLATION_RE = re.compile(r"\$\{[^}]+\}")
 _DOCKER_VALUE_FLAGS = frozenset(
     {
@@ -386,36 +393,6 @@ def _local_mcp_identity(command: str, args: list[str], server_name: object) -> s
     return None
 
 
-# uv global options (`uv [OPTIONS] <COMMAND>`) that consume a separate
-# value. Used by `_command_dispatch` to walk past option/value pairs and
-# locate the actual subcommand. Inline `--flag=value` doesn't appear here
-# (the value is embedded in the same token).
-#
-# This list is best-effort against the uv CLI as of mid-2026. Missing
-# entries cause `uv <unknown-flag> <value> tool run X` to fall to binary
-# fallback instead of dispatching as uvx — false negative, not false
-# positive, so safe to ship and extend incrementally as new flags land.
-_UV_VALUE_FLAGS = frozenset(
-    {
-        "--directory",
-        "--project",
-        "--config-file",
-        "--cache-dir",
-        "--python",
-        "--python-preference",
-        "--color",
-        "--default-index",
-        "--index",
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
-        "--keyring-provider",
-        "--allow-insecure-host",
-        "--trusted-host",
-    }
-)
-
-
 def _command_dispatch(command: str | None, args: list[str]) -> tuple[str, list[str]]:
     """Normalize `uv tool run <pkg>` and `bun x <pkg>` into the equivalent
     `uvx <pkg>` / `bunx <pkg>` runner forms.
@@ -434,17 +411,35 @@ def _command_dispatch(command: str | None, args: list[str]) -> tuple[str, list[s
         return "bunx", args[1:]
     if classified != "uv":
         return command, args
-    i = 0
-    while i < len(args) and args[i].startswith("-"):
-        if "=" in args[i]:
-            i += 1
-        elif args[i] in _UV_VALUE_FLAGS:
-            i += 2
-        else:
-            i += 1
+    i = _skip_leading_uv_options(args)
     if i + 1 < len(args) and args[i] == "tool" and args[i + 1] == "run":
         return "uvx", args[i + 2 :]
     return command, args
+
+
+#: Launchers whose whole launch line a host accepts in `command` alone.
+_LAUNCH_LINE_COMMANDS = frozenset({"npx", "bunx", "bun", "uvx", "uv", "docker"})
+
+
+def _split_launch_line(raw_command: object, raw_args: list[str]) -> tuple[str | None, list[str]]:
+    """Split `command: "npx -y pkg@1.0.0"` with no `args` into its launcher and args.
+
+    Cursor accepts a whole launch line in `command`. Read as one token it is a
+    binary named `npx -y pkg@1.0.0`, and the package gets no PURL. The split
+    applies only when the first token is a package launcher, so an executable
+    path that contains a space stays one command.
+    """
+    if not isinstance(raw_command, str):
+        return None, raw_args
+    if raw_args or not raw_command.strip() or len(raw_command.split()) < 2:
+        return raw_command, raw_args
+    try:
+        tokens = shlex.split(raw_command)
+    except ValueError:
+        return raw_command, raw_args
+    if len(tokens) < 2 or _classify_command(tokens[0]) not in _LAUNCH_LINE_COMMANDS:
+        return raw_command, raw_args
+    return tokens[0], tokens[1:]
 
 
 def _classify_command(command: str) -> str:
@@ -490,9 +485,8 @@ def parse_mcp_servers(
             continue
         locator = f"{locator_prefix}.{server_name}"
         # ADR-0020: URL-bearing entries are remote MCPs and take precedence
-        # over any stdio fields in the same entry. The MCP spec treats
-        # transport as mutually exclusive; favoring URL matches Claude
-        # Code's runtime resolution.
+        # over stdio fields in this permissive declaration parser. Host
+        # selectors validate their own transport requirements first.
         raw_url = entry.get("url")
         if isinstance(raw_url, str) and raw_url:
             remote_ref = _make_remote_mcp_ref(
@@ -521,17 +515,15 @@ def parse_mcp_servers(
         raw_args = [a for a in raw_args if isinstance(a, str)]
         if strict and (not isinstance(raw_command, str) or not raw_command):
             raise ValueError(f"MCP server {server_name!r} must have a command or URL")
-        command, args = _command_dispatch(
-            raw_command if isinstance(raw_command, str) else None,
-            raw_args,
-        )
+        command, args = _command_dispatch(*_split_launch_line(raw_command, raw_args))
         # Posture rules (plan 014) need the raw install reference to decide
         # whether it's mutable. Reconstruct from raw_command + raw_args so
         # we capture exactly what the user wrote (before _command_dispatch
         # rewrites `uv run python` etc.).
         install_source = _format_install_source(raw_command, raw_args)
         cmd_class = _classify_command(command) if command else ""
-        if cmd_class == "npx":
+        if cmd_class in {"npx", "bunx"}:
+            # bunx launches the same npm specs as npx.
             name, version = _parse_npx_args(args)
             if name and version:
                 refs.append(
@@ -597,29 +589,6 @@ def parse_mcp_servers(
                             extra=_mcp_ref_extra(source_manifest, install_source, server_name),
                         )
                     )
-        elif cmd_class == "bunx":
-            name, version = _parse_npx_args(args)
-            if name and version:
-                refs.append(
-                    ComponentRef(
-                        ecosystem="npm",
-                        name=name,
-                        version=version,
-                        source_manifest=source_manifest,
-                        source_locator=locator,
-                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
-                    )
-                )
-            elif name:
-                refs.append(
-                    ComponentRef(
-                        ecosystem="npm",
-                        name=name,
-                        source_manifest=source_manifest,
-                        source_locator=locator,
-                        extra=_mcp_ref_extra(source_manifest, install_source, server_name),
-                    )
-                )
         elif cmd_class == "docker":
             name, version = _parse_docker_run_image(args)
             if name:
@@ -747,8 +716,8 @@ def _normalize_remote_identity(url: str) -> str | None:
 def _classify_remote_transport(entry: dict) -> str:
     """Return the transport label for a URL-bearing entry.
 
-    Defaults to "http" when no explicit `type` is provided — matches the
-    common shorthand for plain-URL entries in Claude Code configs.
+    Defaults to "http" for permissive inventory parsing. Host-specific
+    selection validates transport requirements before calling this parser.
     """
     raw_type = entry.get("type")
     if isinstance(raw_type, str) and raw_type:

@@ -17,14 +17,14 @@ from __future__ import annotations
 
 import re
 
+from tools.identity import _skip_leading_uv_options
 from tools.parsers.mcp_json import (
-    _UV_VALUE_FLAGS,
+    _COMMIT_SHA_RE,
     _parse_npx_args,
     _parse_uvx_args,
     _parse_uvx_github_from,
 )
 
-_SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 _DOCKER_DIGEST_RE = re.compile(r"@sha256:[a-f0-9]{64}$")
 _EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[\w.]+)?(\+[\w.]+)?$")
 
@@ -38,6 +38,10 @@ def is_mutable_reference(ref: str) -> bool:
     # Plain http(s) URLs (not git+http) — handled by insecure-transport rule.
     if ref.startswith(("http://", "https://")):
         return False
+
+    # npm's own `npm:<name>[@version]` scheme, as Pi's package declarations use it.
+    if ref.startswith("npm:"):
+        return _is_mutable_pkg_spec(ref[len("npm:") :].strip())
 
     # npx package specs — parse --package/-p flags before falling back to positional
     if ref.startswith("npx "):
@@ -58,16 +62,11 @@ def is_mutable_reference(ref: str) -> bool:
             return True
         return _is_mutable_pkg_spec(f"{name}=={version}")
 
-    # `uv tool run <spec>` — equivalent to uvx; skip any leading uv global
-    # options (those start with `-`) to reach `tool run`.
+    # `uv tool run <spec>` is equivalent to uvx. Skip leading uv global
+    # options with the shared walker, then read `tool run`.
     if ref.startswith("uv "):
         tokens = ref.split()
-        i = 1
-        while i < len(tokens) and tokens[i].startswith("-"):
-            if "=" not in tokens[i] and tokens[i] in _UV_VALUE_FLAGS:
-                i += 2  # value-taking flag: skip flag and its separate value token
-            else:
-                i += 1
+        i = 1 + _skip_leading_uv_options(tokens[1:])
         if i + 1 < len(tokens) and tokens[i] == "tool" and tokens[i + 1] == "run":
             # Delegate to _parse_uvx_args: handles --from, --python, --with, etc.
             # (uv tool run is semantically equivalent to uvx).
@@ -126,7 +125,7 @@ def _is_mutable_git_ref(ref: str) -> bool:
         tail = ref[idx + 1 :].strip()
         # Strip any trailing query/path after the ref.
         tail = tail.split("?", 1)[0].split("/", 1)[0]
-        if _SHA_RE.match(tail):
+        if _COMMIT_SHA_RE.match(tail):
             return False
         return True
     return True  # no ref pinned at all

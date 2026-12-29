@@ -12,40 +12,37 @@ A subcommand names *where to look*, and each produces the composition source
 rather than restating it: `endpoint` yields `installed`, `repo` yields `declared`.
 `--format json`/`exposure` emit one document per scan — the findings list stays
 flat and each agent appears in its `agents[]` entry — while text emits one card
-per agent (ADR-0047). That is one document and one card today.
+per agent (ADR-0047).
 
 ## Repository scans
 
 `openaca scan repo` walks supported manifests under `--target`.
 
-It covers:
-
-- committed project-host config such as `.claude/settings.json`,
-  `.claude/skills`, `.claude/commands`, and `.claude/agents`;
-- manifest-backed SDK config such as a root `.mcp.json` used by an agent
-  framework;
-- agent-component package manifests, such as `package.json` or
-  `pyproject.toml` inside a Claude Code plugin.
+It covers the files that each registered agent kind reads.
+The [coverage reference](../reference/coverage.md) lists those files
+for Claude Code, Cursor, Codex, Devin CLI, Pi, and OpenCode.
 
 Repository findings mean: this repository declares a component or dependency
 that OpenACA can inventory, assess, or match. They do not prove the deployed
 application loaded that component at runtime.
 
 **A repo declaring no agent produces no document.** Evidence of a declared agent
-is a *file* the runtime owns — `.claude/settings.json`, a skill, a command, a
-subagent, `.claude-plugin/plugin.json`, or the project `.mcp.json`. An empty
-`.claude/` directory is not evidence (Git does not preserve one, so it is not a
-portable declaration), and neither is a bare `mcp.json`, which no runtime owns
-exclusively. A repository of ordinary package manifests declares no agent, so
-`scan repo` reports that and exits `0` — this is the deliberate asymmetry with
-`endpoint`, where an installed runtime with no configuration is a real agent
-with zero components.
+is a file that a registered runtime owns. Each per-kind spec names those files.
+
+An empty `.claude/` directory is not evidence. Git does not preserve an empty
+directory, so it is not a portable declaration. A bare `mcp.json` is also not
+evidence, because no runtime owns that name exclusively.
+
+A repository of ordinary package manifests declares no agent, so `scan repo`
+reports that and exits `0`. This is the deliberate asymmetry with `endpoint`.
+There, an installed runtime with no configuration is a real agent with zero
+components.
 
 ## Endpoint scans
 
-`openaca scan endpoint` reads installed local state for the active agent host.
-For Claude Code, that means user-level config under `~/.claude` by default, or
-`$CLAUDE_CONFIG_DIR` when set.
+`openaca scan endpoint` reads every installed agent kind whose default config directory exists.
+Claude Code uses `$CLAUDE_CONFIG_DIR` when set, and `~/.claude` otherwise.
+The [CLI reference](../reference/cli.md) lists the other default directories.
 
 Endpoint scans are closer to installed ground truth because they can see
 resolved local state such as installed plugins and configured MCP servers.
@@ -55,15 +52,14 @@ is reported with zero components rather than being invisible.
 
 ## Project context
 
-Claude Code also supports project-scoped agent config. Endpoint scans include
-only user-level config unless you opt into project context:
+An endpoint scan omits project config until you pass `--project`:
 
 ```bash
 openaca scan endpoint --project /path/to/repo
 ```
 
-Use `--project .` from inside a repo to ask: what would this local Claude Code
-installation load when used in this project?
+Use `--project .` inside a repo.
+The scan includes the project config that the installed agents load.
 
 ## Same component, different context
 

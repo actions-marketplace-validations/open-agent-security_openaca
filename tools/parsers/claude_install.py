@@ -30,11 +30,12 @@ Settings layering is mode-specific:
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
-from tools.component_ref import ComponentRef
+from tools.component_ref import ComponentRef, component_name_for, component_type_for
 from tools.graph import WarningLog, record_gap
 from tools.marketplace import key as marketplace_key
 from tools.parsers import (
@@ -50,10 +51,12 @@ from tools.parsers import (
     uv_lock,
 )
 from tools.parsers.claude_plugin_root import walk_plugin_root
+from tools.parsers.claude_settings import _plugin_identity, _split_plugin_key
 from tools.parsers.gitignore import iter_unignored_files, load_gitignore_spec
 from tools.parsers.settings_layers import (
     SCOPE_PRECEDENCE,
     SettingsLayers,
+    settings_paths_by_scope,
 )
 from tools.parsers.settings_layers import (
     load as load_settings,
@@ -110,6 +113,11 @@ def parse_install(
         # not just a note, and `extend` alone cannot carry that distinction.
         warnings.absorb(plugin_walk_warnings)
 
+    if mode == "endpoint":
+        try:
+            refs.extend(effective_mcp_refs(install_root, project_root))
+        except (OSError, ValueError, UnicodeError):
+            warnings.gap("could not read native/project MCP configuration")
     refs.extend(_walk_direct_components(install_root, project_root, layers, mode))
     return refs, warnings
 
@@ -216,30 +224,23 @@ def _walk_active_plugins(
         # no version) or endpoint mode (installed_plugins.json, version known).
         component_identity = _plugin_identity(plugin_name, marketplace)
         try:
-            marketplace_source = _marketplace_source(layers, mode, marketplace)
+            marketplace_source = _marketplace_source(
+                layers, mode, marketplace, install_root=lockfile_path.parent.parent
+            )
         except ValueError as exc:
             warnings.append(f"plugin {plugin_key}: invalid marketplace source ({exc})")
             marketplace_source = None
-        extra = {
-            "component_type": "plugin",
-            "declared_by": {"kind": "skill_lock", "path": str(lockfile_path)},
-            "component_path": [{"type": "plugin", "name": plugin_name}],
-            "gitCommitSha": entry.get("gitCommitSha"),
-            "installPath": entry.get("installPath"),
-            "marketplace": marketplace,
-            "scope": entry.get("scope"),
-        }
-        if marketplace_source is not None:
-            extra["marketplace_source"] = marketplace_source
-
         refs.append(
-            ComponentRef(
-                name=plugin_name,
+            _installed_plugin_ref(
+                plugin_name=plugin_name,
                 version=version,
                 component_identity=component_identity,
-                source_manifest=str(lockfile_path),
-                source_locator=f"$.plugins.{plugin_key}[{index}]",
-                extra=extra,
+                lockfile_path=lockfile_path,
+                plugin_key=plugin_key,
+                index=index,
+                entry=entry,
+                marketplace=marketplace,
+                marketplace_source=marketplace_source,
             )
         )
 
@@ -257,6 +258,121 @@ def _walk_active_plugins(
                 refs.extend(tier2_refs)
 
     return refs, warnings
+
+
+def is_unoverridden_default_claude_root(
+    install_root: Path, *, config_root_overridden: bool
+) -> bool:
+    """True when `install_root` is the default `~/.claude` and nothing moved it.
+
+    `effective_mcp_refs` reads the legacy `~/.claude.json` only in this case.
+    The graph normalizer uses the same test, so the two cannot drift.
+    """
+    return (
+        not config_root_overridden
+        and not os.environ.get("CLAUDE_CONFIG_DIR")
+        and install_root.resolve() == (Path.home() / ".claude").resolve()
+    )
+
+
+def effective_mcp_refs(
+    install_root: Path, project_root: Path | None, *, config_root_overridden: bool = False
+) -> list[ComponentRef]:
+    """Select native local, project and user MCP entries, in that order."""
+    path = install_root / ".claude.json"
+    if is_unoverridden_default_claude_root(
+        install_root, config_root_overridden=config_root_overridden
+    ):
+        path = Path.home() / ".claude.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        document = {}
+    if not isinstance(document, dict):
+        raise ValueError("native MCP configuration must be an object")
+    project = {}
+    project_key = None
+    if project_root is not None:
+        projects = document.get("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("native MCP projects must be an object")
+        project_key = str(project_root.resolve())
+        project = projects.get(project_key, {})
+        if not isinstance(project, dict):
+            raise ValueError("native MCP project must be an object")
+    disabled = project.get("disabledMcpServers", [])
+    if not isinstance(disabled, list) or not all(isinstance(name, str) for name in disabled):
+        raise ValueError("native MCP disabledMcpServers must be a list of strings")
+    maps = [
+        (project.get("mcpServers", {}), path, "$.projects[<project>].mcpServers", "local"),
+    ]
+    if project_root is not None:
+        project_path = project_root / ".mcp.json"
+        try:
+            project_document = json.loads(project_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            project_document = {}
+        if not isinstance(project_document, dict):
+            raise ValueError("project MCP configuration must be an object")
+        maps.append(
+            (project_document.get("mcpServers", {}), project_path, "$.mcpServers", "project")
+        )
+    maps.append((document.get("mcpServers", {}), path, "$.mcpServers", "user"))
+    selected: dict[str, ComponentRef] = {}
+    # A valid entry (per Claude Code's own rules, not this generic parser's
+    # narrower understanding of a command/url) reserves its name as soon as
+    # it is seen, before the generic parser ever runs — regardless of
+    # whether that parser then raises (e.g. an interpolated url it can't
+    # normalize), or silently returns no ref for a form it doesn't
+    # recognize (e.g. `npx -c '<cmd>'`, valid per npm's own docs). Either
+    # way the entry is real and active; claiming the name here keeps a
+    # same-named lower-scope entry from being selected in its place.
+    claimed: set[str] = set()
+    for servers, source, locator, scope in maps:
+        if not isinstance(servers, dict):
+            raise ValueError("MCP servers must be an object")
+        for name, entry in servers.items():
+            # disabledMcpServers and the project .mcp.json approval lists
+            # (disabledMcpjsonServers/enabledMcpjsonServers) cover disjoint
+            # server sets; applying it to the "project" scope would drop an
+            # active project server that merely shares a name.
+            if (scope != "project" and name in disabled) or name in claimed:
+                continue
+            if not _valid_claude_mcp_entry(entry):
+                continue
+            claimed.add(name)
+            try:
+                parsed = mcp_json.parse_mcp_servers(
+                    {name: entry}, str(source), locator, strict=True
+                )
+            except ValueError:
+                continue  # An invalid declaration does not invalidate its valid siblings.
+            for ref in parsed:
+                extra = {"claude_mcp_scope": scope}
+                if scope == "local" and project_key is not None:
+                    extra["claude_mcp_project_key"] = project_key
+                selected[name] = replace(ref, extra={**ref.extra, **extra})
+    return list(selected.values())
+
+
+def _valid_claude_mcp_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict) or entry.get("disabled") is True:
+        return False
+    transport = entry.get("type", "stdio")
+    if transport == "stdio":
+        args = entry.get("args", [])
+        return (
+            not entry.get("url")
+            and isinstance(entry.get("command"), str)
+            and bool(entry["command"])
+            and isinstance(args, list)
+            and all(isinstance(arg, str) for arg in args)
+        )
+    return (
+        transport in ("http", "sse", "ws", "streamable-http")
+        and isinstance(entry.get("url"), str)
+        and bool(entry["url"])
+    )
 
 
 def _walk_direct_components(
@@ -293,15 +409,7 @@ def _walk_direct_components(
     excluded_scopes: set[str] = {"local"} if mode == "repo" else set()
 
     # Direct MCPs and hooks from settings, per scope.
-    scope_to_settings_path = {
-        "user": install_root / "settings.json",
-        "project": (project_root / ".claude" / "settings.json")
-        if project_root is not None
-        else None,
-        "local": (project_root / ".claude" / "settings.local.json")
-        if project_root is not None
-        else None,
-    }
+    scope_to_settings_path = settings_paths_by_scope(install_root, project_root)
     for scope in SCOPE_PRECEDENCE:
         if scope == "managed" or scope in excluded_scopes:
             continue
@@ -324,7 +432,7 @@ def _walk_direct_components(
         refs.extend(hooks_json.parse_settings_hooks(settings_path, hooks_block, scope=scope))
 
     # Project-scoped .mcp.json at the repo root.
-    if project_root is not None:
+    if project_root is not None and mode != "endpoint":
         project_mcp = project_root / ".mcp.json"
         if project_mcp.is_file():
             try:
@@ -603,8 +711,8 @@ def _with_plugin_context(
     out: list[ComponentRef] = []
     plugin_node = {"type": "plugin", "name": plugin_name}
     for ref in refs:
-        child_type = _component_type_for_child(ref)
-        child_name = _component_name_for_child(ref)
+        child_type = component_type_for(ref)
+        child_name = component_name_for(ref)
         extra = dict(ref.extra)
         extra["component_type"] = child_type
         extra["declared_by"] = {
@@ -617,58 +725,81 @@ def _with_plugin_context(
     return out
 
 
-def _component_type_for_child(ref: ComponentRef) -> str:
-    extra_type = ref.extra.get("component_type")
-    if isinstance(extra_type, str) and extra_type:
-        return extra_type
-    return "component"
+def _installed_plugin_ref(
+    *,
+    plugin_name: str,
+    version: str | None,
+    component_identity: str,
+    lockfile_path: Path,
+    plugin_key: str,
+    index: int,
+    entry: dict,
+    marketplace: str | None,
+    marketplace_source: str | None,
+) -> ComponentRef:
+    """The plugin ref the install walker and graph seeding both emit.
 
-
-def _component_name_for_child(ref: ComponentRef) -> str:
-    component_path = ref.extra.get("component_path")
-    if isinstance(component_path, list) and component_path:
-        last = component_path[-1]
-        if isinstance(last, dict) and isinstance(last.get("name"), str):
-            return last["name"]
-    if ref.name:
-        return ref.name
-    if ref.component_identity:
-        return ref.component_identity
-    return "<unidentified>"
-
-
-def _split_plugin_key(plugin_key: str) -> tuple[str, Optional[str]]:
-    if "@" in plugin_key:
-        name, marketplace = plugin_key.rsplit("@", 1)
-        return name, marketplace or None
-    return plugin_key, None
-
-
-def _plugin_identity(plugin_name: str, marketplace: Optional[str]) -> str:
-    if marketplace:
-        return f"plugin/{marketplace}/{plugin_name}"
-    return f"plugin/{plugin_name}"
+    Endpoint renderers and the mutable-install rule read this metadata.
+    One builder keeps the two callers from drifting.
+    """
+    extra: dict[str, Any] = {
+        "component_type": "plugin",
+        "declared_by": {"kind": "skill_lock", "path": str(lockfile_path)},
+        "component_path": [{"type": "plugin", "name": plugin_name}],
+        "gitCommitSha": entry.get("gitCommitSha"),
+        "installPath": entry.get("installPath"),
+        "marketplace": marketplace,
+        "scope": entry.get("scope"),
+    }
+    if marketplace_source is not None:
+        extra["marketplace_source"] = marketplace_source
+    return ComponentRef(
+        name=plugin_name,
+        version=version,
+        component_identity=component_identity,
+        source_manifest=str(lockfile_path),
+        source_locator=f"$.plugins.{plugin_key}[{index}]",
+        extra=extra,
+    )
 
 
 def _marketplace_source(
-    layers: SettingsLayers, mode: Mode, marketplace: Optional[str]
+    layers: SettingsLayers,
+    mode: Mode,
+    marketplace: Optional[str],
+    *,
+    install_root: Path | None = None,
 ) -> Optional[str]:
     """Return the source value a managed marketplace policy can match.
 
     The installed-plugin lockfile records only the marketplace's local name.
-    Claude settings retain the source object that supplied that name, so use
-    the merged active settings rather than guessing from a plugin identity.
+    Use active settings or the native endpoint registry for source evidence.
+    A plugin identity alone cannot establish the source.
     """
     if marketplace is None:
         return None
     settings = layers.merged(mode)
     marketplaces = settings.get("extraKnownMarketplaces")
     if marketplaces is None:
-        return None
+        marketplaces = {}
     if not isinstance(marketplaces, dict):
         raise ValueError("marketplace registrations must be an object")
-    entry = marketplaces.get(marketplace)
-    if entry is None:
+    if marketplace in marketplaces:
+        entry = marketplaces[marketplace]
+    elif mode == "endpoint" and install_root is not None:
+        registry = install_root / "plugins" / "known_marketplaces.json"
+        if not registry.exists():
+            return None
+        try:
+            registered = json.loads(registry.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("could not read native marketplace registrations") from exc
+        if not isinstance(registered, dict):
+            raise ValueError("native marketplace registrations must be an object")
+        if marketplace not in registered:
+            return None
+        entry = registered[marketplace]
+    else:
         return None
     if not isinstance(entry, dict):
         raise ValueError("marketplace registration must be an object")

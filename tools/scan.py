@@ -719,7 +719,6 @@ def _next_actions_for(agent: AgentInstance) -> list[str]:
     if agent.project_root is None:
         actions.append("include project-local config: openaca scan endpoint --project .")
     actions.append("emit Agent BOM: openaca bom endpoint --output-dir boms/")
-    actions.append("sync to remote: openaca remote sync endpoint")
     return actions
 
 
@@ -940,6 +939,8 @@ def _scan_discovered_agents(
                 extra_manifests=prep.extra_manifests,
                 agent_kind=agent.kind_id,
                 agent_id=agent.agent_id,
+                config_dir=agent.config_root,
+                project_root=agent.project_root,
             )
             posture_findings.extend(agent_posture)
 

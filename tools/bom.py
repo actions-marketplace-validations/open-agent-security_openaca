@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -23,20 +24,22 @@ from tools.capability import COVERAGE_LEVELS, Capability, capabilities_for_ref
 from tools.capability_corpus import load_capability_corpus
 from tools.component_ref import ComponentRef, canonical_component_identity
 from tools.graph import Edge, Graph, Node
-from tools.identity import infer_unpinned_mcp_package, match_coordinate_for_bom
+from tools.identity import infer_unpinned_mcp_package, match_coordinate_for_bom, nonempty_str
+from tools.marketplace import source_digest
 
-OPENACA_BOM_SCHEMA_VERSION = "0.5"
+OPENACA_BOM_SCHEMA_VERSION = "0.7"
 CYCLONEDX_SPEC_VERSION = "1.7"
 
-# `0.5` means agent-rooted (ADR-0044): `metadata.component` is present and keyed
-# `root/<kind>[/<id>]`. Any document that isn't in that shape — a graphless call
+# `0.5` and later mean agent-rooted (ADR-0044): `metadata.component` is present
+# and keyed `root/<kind>[/<id>]`. `0.6` adds the native Claude MCP scope
+# properties. `0.7` adds the Codex app and marketplace source digest
+# properties. A document that isn't in that shape — a graphless call
 # (`build_agent_bom(refs, ...)` with no `graph=`, so there is no `metadata.component`
-# at all) or the remote collector's still-place-rooted graph (`tools/remote/
-# collector.py` calls `build_agent_bom` with a graph but no `agent_kind`, so
-# `target_bom_ref` is the synthetic target key, not a `root/`-prefixed one) — must
-# keep claiming `0.4`, the version its shape actually is, or a version-aware
-# consumer reads `0.5` and expects a `metadata.component` it isn't getting.
+# at all) — must keep claiming `0.4`, the version its shape actually is, or a
+# version-aware consumer reads `0.5` and expects a `metadata.component` it isn't
+# getting.
 _LEGACY_PLACE_ROOTED_SCHEMA_VERSION = "0.4"
+AGENT_ROOTED_SCHEMA_VERSIONS = frozenset({"0.5", "0.6", OPENACA_BOM_SCHEMA_VERSION})
 
 # The `metadata.component` bom-ref prefix marking an agent-rooted document
 # (ADR-0045). Not `agent/`: the closed component-type set already uses that for a
@@ -82,6 +85,10 @@ class AgentBOM:
     agent_name: str | None = None
     composition_source: str | None = None
     composition_coverage: str | None = None
+    #: What the agent provides itself (ADR-0076), listed on the root and never
+    #: as components.
+    builtin_agents: tuple[str, ...] = ()
+    builtin_skills: tuple[str, ...] = ()
 
     def component_refs(self) -> list[ComponentRef]:
         return [component.ref for component in self.components]
@@ -140,7 +147,7 @@ class AgentBOM:
     def _metadata_component(self) -> dict[str, Any]:
         assert self.target_bom_ref is not None
         if self.agent_kind is None:
-            # Legacy place-rooted document (the remote collector).
+            # Legacy place-rooted document: graph-backed, but with no `agent_kind`.
             return {
                 "type": "application",
                 "bom-ref": self.target_bom_ref,
@@ -156,6 +163,12 @@ class AgentBOM:
         properties.append(
             {"name": "openaca:composition_coverage", "value": self.composition_coverage or ""}
         )
+        for name, listed in (
+            ("openaca:builtin_agents", self.builtin_agents),
+            ("openaca:builtin_skills", self.builtin_skills),
+        ):
+            if listed:
+                properties.append({"name": name, "value": json.dumps(sorted(set(listed)))})
         return {
             "type": "application",
             "bom-ref": self.target_bom_ref,
@@ -178,12 +191,12 @@ def _is_annotated(extra: dict[str, Any]) -> bool:
     return True
 
 
-def _annotate_capabilities(refs: Iterable[ComponentRef]) -> None:
+def _annotate_capabilities(refs: Iterable[ComponentRef], *, agent_kind: str | None = None) -> None:
     corpus = load_capability_corpus()
     for ref in refs:
         if _is_annotated(ref.extra):
             continue
-        caps, coverage = capabilities_for_ref(ref, corpus)
+        caps, coverage = capabilities_for_ref(ref, corpus, agent_kind=agent_kind)
         ref.extra["capabilities"] = [c.to_dict() for c in caps]
         ref.extra["capability_coverage"] = coverage
 
@@ -201,6 +214,8 @@ def build_agent_bom(
     agent_name: str | None = None,
     composition_source: str | None = None,
     composition_coverage: str | None = None,
+    builtin_agents: tuple[str, ...] = (),
+    builtin_skills: tuple[str, ...] = (),
 ) -> AgentBOM:
     if graph is not None:
         return _build_agent_bom_from_graph(
@@ -214,15 +229,20 @@ def build_agent_bom(
             agent_name=agent_name,
             composition_source=composition_source,
             composition_coverage=composition_coverage,
+            builtin_agents=builtin_agents,
+            builtin_skills=builtin_skills,
         )
-    _annotate_capabilities(refs)
+    _annotate_capabilities(refs, agent_kind=agent_kind)
     components = [
         BOMComponent(ref=ref, bom_ref=bom_ref)
         for ref, bom_ref in zip(refs, _stable_bom_refs(refs), strict=True)
     ]
+    # Composition edges come from the graph. A flat ref list (the `graph is None`
+    # path) carries no composition information now that `attributed_to` is gone,
+    # so a graphless BOM has no edges. Callers that need edges pass a `Graph`.
     return AgentBOM(
         components=components,
-        edges=_build_edges(components),
+        edges=[],
         target_type=target_type,
         target=target,
         source_unit_count=source_unit_count,
@@ -250,6 +270,8 @@ def _build_agent_bom_from_graph(
     agent_name: str | None = None,
     composition_source: str | None = None,
     composition_coverage: str | None = None,
+    builtin_agents: tuple[str, ...] = (),
+    builtin_skills: tuple[str, ...] = (),
 ) -> AgentBOM:
     """Encode the composition graph: node.key == bom-ref (the V1 invariant).
 
@@ -269,7 +291,7 @@ def _build_agent_bom_from_graph(
         for node in graph.nodes.values()
         if node.ref is not None and graph.scope_of(node) in _AGENT_SCOPES
     ]
-    _annotate_capabilities(ref for _, ref in included_refs)
+    _annotate_capabilities((ref for _, ref in included_refs), agent_kind=agent_kind)
     for node, node_ref in included_refs:
         ref = replace(
             node_ref,
@@ -297,6 +319,8 @@ def _build_agent_bom_from_graph(
         agent_name=agent_name,
         composition_source=composition_source,
         composition_coverage=composition_coverage,
+        builtin_agents=builtin_agents,
+        builtin_skills=builtin_skills,
     )
 
 
@@ -463,8 +487,8 @@ def _component_ref_from_cyclonedx(component: dict[str, Any]) -> ComponentRef:
     extra["_identity_finalized"] = True
     return ComponentRef(
         ecosystem=parsed.get("ecosystem"),
-        name=parsed.get("name") or _string(component.get("name")),
-        version=parsed.get("version") or _string(component.get("version")),
+        name=parsed.get("name") or nonempty_str(component.get("name")),
+        version=parsed.get("version") or nonempty_str(component.get("version")),
         source_manifest=props.get("openaca:source_manifest") or "",
         source_locator=props.get("openaca:source_locator") or "",
         component_identity=component_identity,
@@ -535,13 +559,6 @@ def _short_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
-def _build_edges(components: list[BOMComponent]) -> list[BOMEdge]:
-    # Composition edges come from the graph. A flat ref list (the `graph is None`
-    # path) carries no composition information now that `attributed_to` is gone,
-    # so a graphless BOM has no edges. Callers that need edges pass a `Graph`.
-    return []
-
-
 def _component_to_cyclonedx(component: BOMComponent) -> dict[str, Any]:
     ref = component.ref
     identity = canonical_component_identity(ref)
@@ -591,9 +608,26 @@ def _component_properties(ref: ComponentRef) -> list[dict[str, str]]:
     )
     _append_prop(props, "openaca:git_ref", (ref.extra or {}).get("git_ref"))
     _append_prop(props, "openaca:transport", (ref.extra or {}).get("transport"))
+    _append_prop(props, "openaca:codex_app_id", (ref.extra or {}).get("codex_app_id"))
+    _append_json_prop(
+        props, "openaca:codex_app_namespaces", (ref.extra or {}).get("codex_app_namespaces")
+    )
     _append_prop(props, "openaca:url", (ref.extra or {}).get("url"))
     _append_prop(props, "openaca:plugin_scope", (ref.extra or {}).get("scope"))
+    if _openaca_component_type(ref) == "plugin":
+        source = (ref.extra or {}).get("marketplace_source")
+        digest = (
+            source_digest(source)
+            if isinstance(source, str)
+            else (ref.extra or {}).get("marketplace_source_digest")
+        )
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+            _append_prop(props, "openaca:marketplace_source_digest", digest)
     _append_prop(props, "openaca:git_commit_sha", (ref.extra or {}).get("gitCommitSha"))
+    _append_prop(props, "openaca:claude_mcp_scope", (ref.extra or {}).get("claude_mcp_scope"))
+    _append_prop(
+        props, "openaca:claude_mcp_project_key", (ref.extra or {}).get("claude_mcp_project_key")
+    )
     # A kind with readable enable state (ADR-0055) sets `extra["enabled"]` as an
     # actual bool; a kind without one (Cursor) omits the key entirely, and that
     # absence must survive — emitting only for `True`/`False` keeps "unknown"
@@ -690,6 +724,7 @@ def _extra_from_properties(props: dict[str, str]) -> dict[str, Any]:
         ("openaca:component_path", "component_path"),
         ("openaca:source", "source"),
         ("openaca:artifact_coordinates", "artifact_coordinates"),
+        ("openaca:codex_app_namespaces", "codex_app_namespaces"),
     ):
         value = props.get(prop_name)
         if value:
@@ -702,9 +737,13 @@ def _extra_from_properties(props: dict[str, str]) -> dict[str, Any]:
         ("openaca:source_subdirectory", "source_subdirectory"),
         ("openaca:git_ref", "git_ref"),
         ("openaca:transport", "transport"),
+        ("openaca:codex_app_id", "codex_app_id"),
         ("openaca:url", "url"),
         ("openaca:plugin_scope", "scope"),
+        ("openaca:marketplace_source_digest", "marketplace_source_digest"),
         ("openaca:git_commit_sha", "gitCommitSha"),
+        ("openaca:claude_mcp_scope", "claude_mcp_scope"),
+        ("openaca:claude_mcp_project_key", "claude_mcp_project_key"),
     ):
         value = props.get(prop_name)
         if value:
@@ -772,7 +811,3 @@ def _parse_purl(purl: str) -> dict[str, str]:
     if version:
         parsed["version"] = version
     return parsed
-
-
-def _string(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None

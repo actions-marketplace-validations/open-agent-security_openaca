@@ -157,20 +157,6 @@ openaca policy compile policy.yaml --target "$HOME/.claude" --host claude --outp
 sudo install -m 644 /tmp/50-openaca-policy.json "/Library/Application Support/ClaudeCode/managed-settings.d/50-openaca-policy.json"
 ```
 
-When a remote policy is configured, the equivalent endpoint command fetches
-the current organization policy before doing the same fresh local scan and
-compilation:
-
-```bash
-openaca remote configure --token "$OPENACA_REMOTE_TOKEN"
-openaca remote policy compile --target "$HOME/.claude" --host claude --output /tmp/50-openaca-policy.json
-sudo install -m 644 /tmp/50-openaca-policy.json "/Library/Application Support/ClaudeCode/managed-settings.d/50-openaca-policy.json"
-```
-
-It does not install the artifact. If the remote has no policy, cannot be
-reached, or returns an invalid policy, compilation fails without replacing an
-existing artifact.
-
 The current Claude target can enforce exact MCP admission, explicit plugin
 blocks, and a category-wide block on standalone skills. It does not provide a
 managed allowlist for already-installed plugins. A policy with
@@ -232,20 +218,23 @@ no modification of your Claude Code settings.
 
 ## Current coverage
 
-OpenACA V0 focuses on declared and installed agent composition for Claude Code
-and Claude-family filesystem conventions.
+OpenACA V0 supports declared and installed agent composition for multiple agent
+kinds: Claude Code, Cursor, Codex, Devin CLI, Pi, and OpenCode.
 
 Today it reads:
 
 - host-specific agent config such as `.claude/settings.json`, `.mcp.json`,
   `mcp.json`, `claude_desktop_config.json`, `installed_plugins.json`,
-  `SKILL.md`, hooks, commands, and subagents;
+  `opencode.json`, `SKILL.md`, hooks, commands, and subagents (Claude Code,
+  Cursor, Codex, Devin CLI, OpenCode);
+- Pi's `mcp.json`, settings packages with their installed npm versions,
+  extensions, skills, and prompt templates;
 - package manifests and lockfiles when they belong to agent components, such as
-  dependencies bundled by a Claude Code plugin.
+  dependencies bundled by a plugin.
 
 Use `--include-posture` to include configuration-hygiene findings such as
-unpinned installs, insecure MCP endpoints, endpoint overrides, and MCP
-auto-approval.
+unpinned installs, insecure MCP endpoints, inline MCP authentication credentials,
+endpoint overrides, and MCP auto-approval.
 
 See [Coverage](https://github.com/open-agent-security/openaca/blob/main/docs/reference/coverage.md),
 [CLI Reference](https://github.com/open-agent-security/openaca/blob/main/docs/reference/cli.md),
@@ -257,8 +246,7 @@ for the full details.
 OpenACA V0 does not yet see:
 
 - programmatic SDK configuration embedded directly in source code;
-- non-Claude agent-host local state such as Codex CLI, Cursor, Windsurf, or VS
-  Code agent-mode config;
+- non-Claude agent-host local state such as Windsurf or VS Code agent-mode config;
 - vulnerabilities for local-only or source-less components that do not provide
   a package, Git, or external match coordinate;
 - live tool invocations or runtime blocking.

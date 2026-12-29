@@ -32,17 +32,11 @@ import zipfile
 from pathlib import Path
 
 import click
-import yaml
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from tools.overlays import load_overlays
+
 TEMPLATES_DIR = Path(__file__).parent / "templates"
-
-
-def load_corpus(overlays_root: Path) -> list[dict]:
-    corpus: list[dict] = []
-    for path in sorted(overlays_root.rglob("*.yaml")):
-        corpus.append(yaml.safe_load(path.read_text()))
-    return corpus
 
 
 def _ensure_clean(dist: Path) -> None:
@@ -124,7 +118,7 @@ def _render_html(corpus: list[dict], dist: Path) -> None:
 
 def build(overlays_root: Path, schema_path: Path, dist: Path) -> None:
     _ensure_clean(dist)
-    corpus = load_corpus(overlays_root)
+    corpus = load_overlays(overlays_root)
     for overlay in corpus:
         target = dist / "overlays" / f"{overlay['id']}.json"
         target.parent.mkdir(parents=True, exist_ok=True)

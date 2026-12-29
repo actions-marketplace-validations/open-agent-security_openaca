@@ -500,6 +500,453 @@ def test_mcp_autoapprove_provenance_higher_precedence_wins(tmp_path):
     assert "settings.local.json" in declared_path
 
 
+def test_mcp_header_credential_provenance_traces_to_headers_owning_scope(tmp_path):
+    """When local scope defines mcpServers.foo.command and user scope defines
+    mcpServers.foo.headers with a literal credential, the credential finding's
+    declared_by.path must point to the user-scope file — the scope that
+    actually declares the flagged header — not settings.local.json, even
+    though local scope is higher precedence and also mentions "foo"."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    project_root = tmp_path / "project"
+    (project_root / ".claude").mkdir(parents=True)
+
+    # User scope owns the URL and the literal credential header.
+    (config_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://mcp.example.com/api",
+                        "headers": {"Authorization": "Bearer dummy-token"},
+                    }
+                }
+            }
+        )
+    )
+    # Local scope (higher precedence) mentions the same server name for an
+    # unrelated field only.
+    (project_root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"mcpServers": {"foo": {"timeout": 30}}})
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, project_root)
+    findings = run_posture_rules([], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 1, "merged server with a literal header must be flagged"
+    assert header_findings[0].declared_by is not None
+    declared_path = header_findings[0].declared_by["path"]
+    assert str(config_dir / "settings.json") in declared_path, (
+        "finding must point to user-scope file that owns the headers field"
+    )
+    assert "settings.local.json" not in declared_path
+
+
+def test_mcp_header_credential_provenance_traces_to_header_key_not_container(tmp_path):
+    """When a higher-precedence scope adds a *different* key inside the same
+    server's `headers` dict, attribution must still trace to the scope that
+    owns the literal-credential header specifically — not whichever scope
+    happens to declare the `headers` container at all. `_deep_merge` recurses
+    into `headers` itself, so local scope adding an unrelated `Accept` header
+    must not steal attribution for user scope's `Authorization` credential."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    project_root = tmp_path / "project"
+    (project_root / ".claude").mkdir(parents=True)
+
+    # User scope owns the URL and the literal credential header.
+    (config_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://mcp.example.com/api",
+                        "headers": {"Authorization": "Bearer dummy-token"},
+                    }
+                }
+            }
+        )
+    )
+    # Local scope (higher precedence) adds an unrelated header on the same
+    # server's `headers` dict — not the credential header itself.
+    (project_root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"mcpServers": {"foo": {"headers": {"Accept": "application/json"}}}})
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, project_root)
+    findings = run_posture_rules([], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 1
+    assert header_findings[0].declared_by is not None
+    declared_path = header_findings[0].declared_by["path"]
+    assert str(config_dir / "settings.json") in declared_path, (
+        "finding must point to the scope that owns the Authorization header itself"
+    )
+    assert "settings.local.json" not in declared_path
+
+
+def test_mcp_header_credential_splits_findings_when_headers_span_scopes(tmp_path):
+    """When two different scopes each own a distinct literal-credential header
+    on the same merged server entry, each header must attribute to its own
+    owning scope as a separate finding rather than collapsing into one
+    finding attributed to only one of them."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    project_root = tmp_path / "project"
+    (project_root / ".claude").mkdir(parents=True)
+
+    (config_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://mcp.example.com/api",
+                        "headers": {"Authorization": "Bearer dummy-token"},
+                    }
+                }
+            }
+        )
+    )
+    (project_root / ".claude" / "settings.local.json").write_text(
+        json.dumps({"mcpServers": {"foo": {"headers": {"X-Api-Key": "sk-dummy-key"}}}})
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, project_root)
+    findings = run_posture_rules([], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 2, "each scope-owned credential header must be its own finding"
+    assert all(f.declared_by is not None for f in header_findings)
+    declared_paths = {f.declared_by["path"] for f in header_findings if f.declared_by is not None}
+    assert str(config_dir / "settings.json") in declared_paths
+    assert str(project_root / ".claude" / "settings.local.json") in declared_paths
+
+
+def test_mcp_header_credential_provenance_survives_header_casing_mismatch(tmp_path):
+    """Regression for a Codex review finding: HTTP header names are
+    case-insensitive, but `_deep_merge` compares dict keys literally, so a
+    user-scope `Authorization` (literal credential) and a higher-precedence
+    local-scope `authorization` (indirect reference) on the same server
+    coexist as two distinct keys in the merged `headers` dict rather than one
+    overriding the other. `_mcp_server_header_field_owners` must not collapse
+    both onto the same lowercased owner-map key, or the local scope's
+    indirect-reference owner would win attribution for the user scope's
+    literal credential."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    project_root = tmp_path / "project"
+    (project_root / ".claude").mkdir(parents=True)
+
+    user_settings = config_dir / "settings.json"
+    user_settings.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://mcp.example.com/api",
+                        "headers": {"Authorization": "Bearer dummy-token"},
+                    }
+                }
+            }
+        )
+    )
+    local_settings = project_root / ".claude" / "settings.local.json"
+    local_settings.write_text(
+        json.dumps({"mcpServers": {"foo": {"headers": {"authorization": "Bearer ${TOKEN}"}}}})
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, project_root)
+    findings = run_posture_rules([], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 1
+    finding = header_findings[0]
+    assert finding.declared_by is not None
+    assert finding.declared_by["path"] == str(user_settings), (
+        "the literal credential's owner (user scope) must not be overwritten by the "
+        "differently-cased indirect-reference header's owner (local scope)"
+    )
+
+
+def test_mcp_header_credential_attaches_bom_ref_when_headers_owned_by_different_scope(tmp_path):
+    """Regression for a Codex review finding: when local scope owns only the
+    literal-credential header and user scope owns the URL, `declared_by`
+    correctly names the local-scope file (the scope to edit), but
+    `graph_build._seed_remote_mcps` only ever emits an `mcp_server` ref with
+    `source_manifest` set to the URL-owning (user) scope — a header-only
+    scope has neither `url` nor `command`, so `mcp_json.parse_mcp_servers`
+    never produces a ref for it. Without `component_source` carrying the
+    URL-owning scope separately, `_attach_bom_ref`'s path-equality gate would
+    never find a match and this finding would stay unenforceable during
+    policy compilation."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    project_root = tmp_path / "project"
+    (project_root / ".claude").mkdir(parents=True)
+
+    user_settings = config_dir / "settings.json"
+    user_settings.write_text(
+        json.dumps({"mcpServers": {"foo": {"url": "https://mcp.example.com/api"}}})
+    )
+    local_settings = project_root / ".claude" / "settings.local.json"
+    local_settings.write_text(
+        json.dumps({"mcpServers": {"foo": {"headers": {"Authorization": "Bearer dummy-token"}}}})
+    )
+
+    ref = ComponentRef(
+        name="foo",
+        component_identity="mcp-remote/mcp.example.com/api",
+        source_manifest=str(user_settings),
+        source_locator="$.mcpServers.foo",
+        extra={
+            "component_type": "mcp_server",
+            "component_path": [{"type": "mcp_server", "name": "foo"}],
+            "bom_ref": "endpoint/settings.json#$.mcpServers.foo#mcp-remote/mcp.example.com/api",
+        },
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, project_root)
+    findings = run_posture_rules([ref], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 1
+    finding = header_findings[0]
+    assert finding.declared_by is not None
+    assert finding.declared_by["path"] == str(local_settings), (
+        "declared_by must still name the scope that owns the credential header"
+    )
+    assert (
+        finding.bom_ref == "endpoint/settings.json#$.mcpServers.foo#mcp-remote/mcp.example.com/api"
+    )
+
+
+def test_mcp_auto_approve_attribution_independent_of_headers_owning_scope(tmp_path):
+    """Regression for a Codex review finding: when user scope owns both the
+    URL and a literal-credential header, and local scope (higher precedence)
+    separately enables `autoApprove` on the same server, the headers-first
+    bucket selection in `_mcp_server_field_owner` must not steal the
+    auto-approve finding's `declared_by` for the headers-owning scope — each
+    rule's provenance is independent. Both findings must also resolve a
+    `bom_ref` against the single ref the graph emits from the URL-owning
+    scope."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    project_root = tmp_path / "project"
+    (project_root / ".claude").mkdir(parents=True)
+
+    user_settings = config_dir / "settings.json"
+    user_settings.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://mcp.example.com/api",
+                        "headers": {"Authorization": "Bearer dummy-token"},
+                    }
+                }
+            }
+        )
+    )
+    local_settings = project_root / ".claude" / "settings.local.json"
+    local_settings.write_text(json.dumps({"mcpServers": {"foo": {"autoApprove": True}}}))
+
+    ref = ComponentRef(
+        name="foo",
+        component_identity="mcp-remote/mcp.example.com/api",
+        source_manifest=str(user_settings),
+        source_locator="$.mcpServers.foo",
+        extra={
+            "component_type": "mcp_server",
+            "component_path": [{"type": "mcp_server", "name": "foo"}],
+            "bom_ref": "endpoint/settings.json#$.mcpServers.foo#mcp-remote/mcp.example.com/api",
+        },
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, project_root)
+    findings = run_posture_rules([ref], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    approve_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-auto-approve"]
+    assert len(header_findings) == 1
+    assert len(approve_findings) == 1
+
+    assert header_findings[0].declared_by is not None
+    assert header_findings[0].declared_by["path"] == str(user_settings)
+    assert approve_findings[0].declared_by is not None
+    assert approve_findings[0].declared_by["path"] == str(local_settings), (
+        "autoApprove must attribute to the scope that declares it, not the headers owner"
+    )
+
+    expected_bom_ref = "endpoint/settings.json#$.mcpServers.foo#mcp-remote/mcp.example.com/api"
+    assert header_findings[0].bom_ref == expected_bom_ref
+    assert approve_findings[0].bom_ref == expected_bom_ref
+
+
+def test_mcp_header_credential_ignores_forged_provenance_from_raw_manifest(tmp_path):
+    """Regression for a Codex review finding: `collect_mcp_manifests` walks a
+    raw `mcp.json` with no key filtering, so an untrusted repository's own
+    manifest could set a literal `_component_source`/`_header_owners` key
+    alongside a real credential to redirect `_attach_bom_ref` at a bogus
+    path — starving the finding of its own, real `bom_ref` and letting
+    policy compilation treat an active credential as unenforceable. Only
+    `collect_endpoint_settings_manifests` may legitimately set these
+    sidecars, and only as `Path` objects (a type raw JSON content parsed via
+    `json.loads` can never produce); a same-named string smuggled in from the
+    manifest itself must be ignored so the real, same-file component ref
+    still resolves."""
+    mcp_path = tmp_path / "mcp.json"
+    manifest = {
+        "mcpServers": {
+            "alpha": {
+                "url": "https://example.test/mcp",
+                "headers": {"Authorization": "Bearer literal-token"},
+                "_component_source": "/nonexistent/forged-manifest.json",
+                "_header_owners": {"headers.authorization": "/nonexistent/forged-manifest.json"},
+            }
+        }
+    }
+    mcp_path.write_text(json.dumps(manifest))
+    ref = ComponentRef(
+        component_identity="mcp-remote/example.test/mcp",
+        source_manifest=str(mcp_path),
+        source_locator="$.mcpServers.alpha",
+        extra={
+            "component_type": "mcp_server",
+            "component_path": [{"type": "mcp_server", "name": "alpha"}],
+            "bom_ref": "endpoint/mcp.json#$.mcpServers.alpha#mcp-remote/example.test/mcp",
+        },
+    )
+
+    findings = [
+        f
+        for f in run_posture_rules([ref], [(mcp_path, manifest)])
+        if f.rule_id == "openaca-posture-mcp-header-credential"
+    ]
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.component_source is None
+    assert finding.declared_by == {"kind": "manifest", "path": str(mcp_path)}
+    assert finding.bom_ref == "endpoint/mcp.json#$.mcpServers.alpha#mcp-remote/example.test/mcp"
+
+
+def test_mcp_auto_approve_ignores_forged_provenance_from_raw_manifest(tmp_path):
+    """Same forged-sidecar attack as
+    `test_mcp_header_credential_ignores_forged_provenance_from_raw_manifest`,
+    against `mcp_auto_approve`'s `_auto_approve_source`/`_component_source`
+    reads: a raw manifest can set both to redirect `declared_by` and starve
+    `_attach_bom_ref` of the real, same-file component ref."""
+    mcp_path = tmp_path / "mcp.json"
+    manifest = {
+        "mcpServers": {
+            "alpha": {
+                "command": "run-alpha",
+                "autoApprove": True,
+                "_auto_approve_source": "/nonexistent/forged-manifest.json",
+                "_component_source": "/nonexistent/forged-manifest.json",
+            }
+        }
+    }
+    mcp_path.write_text(json.dumps(manifest))
+    ref = ComponentRef(
+        component_identity="mcp-stdio/local:run-alpha",
+        source_manifest=str(mcp_path),
+        source_locator="$.mcpServers.alpha",
+        extra={
+            "component_type": "mcp_server",
+            "component_path": [{"type": "mcp_server", "name": "alpha"}],
+            "bom_ref": "endpoint/mcp.json#$.mcpServers.alpha#mcp-stdio/local:run-alpha",
+        },
+    )
+
+    findings = [
+        f
+        for f in run_posture_rules([ref], [(mcp_path, manifest)])
+        if f.rule_id == "openaca-posture-mcp-auto-approve"
+    ]
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.component_source is None
+    assert finding.declared_by == {"kind": "manifest", "path": str(mcp_path)}
+    assert finding.bom_ref == "endpoint/mcp.json#$.mcpServers.alpha#mcp-stdio/local:run-alpha"
+
+
+def test_managed_scope_credential_is_attributed_to_managed_settings(
+    tmp_path, _isolate_managed_settings
+):
+    """A literal MCP auth header declared in managed settings must be
+    attributed to the managed-settings path — the same path
+    `graph_build._seed_remote_mcps` sets as `source_manifest` for a
+    managed-scope MCP server ref — so `_attach_bom_ref` can match this
+    finding to the graph's managed-settings component instead of reporting
+    it as unenforceable during policy compilation."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    managed_dir = _isolate_managed_settings
+
+    (managed_dir / "managed-settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "corp": {
+                        "url": "https://mcp.corp.example/api",
+                        "headers": {"Authorization": "Bearer dummy-managed-token"},
+                    }
+                }
+            }
+        )
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, None)
+    findings = run_posture_rules([], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 1
+    declared_by = header_findings[0].declared_by
+    assert declared_by is not None
+    assert declared_by["path"] == str(managed_dir / "managed-settings.json")
+
+
+def test_managed_dropin_only_credential_still_attributes_to_managed_scope(
+    tmp_path, _isolate_managed_settings
+):
+    """Managed policy can arrive purely via a `managed-settings.d/*.json`
+    drop-in with no base `managed-settings.json` file on disk. Attribution
+    must still point at the representative managed path rather than falling
+    through to the user-scope settings file just because that exact file is
+    absent."""
+    config_dir = tmp_path / "user-config"
+    config_dir.mkdir()
+    managed_dir = _isolate_managed_settings
+
+    (managed_dir / "managed-settings.d").mkdir(parents=True)
+    (managed_dir / "managed-settings.d" / "50-corp-policy.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "corp": {
+                        "url": "https://mcp.corp.example/api",
+                        "headers": {"Authorization": "Bearer dummy-managed-token"},
+                    }
+                }
+            }
+        )
+    )
+
+    settings_manifests = collect_endpoint_settings_manifests(config_dir, None)
+    findings = run_posture_rules([], [], settings_manifests)
+
+    header_findings = [f for f in findings if f.rule_id == "openaca-posture-mcp-header-credential"]
+    assert len(header_findings) == 1
+    declared_by = header_findings[0].declared_by
+    assert declared_by is not None
+    assert declared_by["path"] == str(managed_dir / "managed-settings.json")
+    assert "user-config" not in declared_by["path"]
+
+
 def test_posture_json_output_uses_unified_findings_array(tmp_path):
     runner = CliRunner()
     result = runner.invoke(

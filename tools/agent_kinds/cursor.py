@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tools.agent_kinds import AgentInstance, AgentKind, DiscoveryContext, matches_evidence
+from tools.agent_kinds import (
+    AgentInstance,
+    AgentKind,
+    Builtins,
+    DiscoveryContext,
+    discover_singleton,
+    matches_evidence,
+)
+from tools.cursor_files import COMMAND_EXTENSIONS, SUBAGENT_EXTENSIONS
 from tools.graph import Graph
-from tools.parsers import CURSOR_MANIFEST_REGISTRY, HOST_AGNOSTIC_REGISTRY
+from tools.parsers import CURSOR_MANIFEST_REGISTRY, HOST_AGNOSTIC_REGISTRY, claude_skill
 from tools.parsers.agent_plugins import is_agent_plugins_manifest
-from tools.parsers.gitignore import iter_unignored_files, load_gitignore_spec
+from tools.parsers.gitignore import iter_unignored_relative_files
 from tools.posture import (
     collect_cursor_endpoint_mcp_manifests,
     collect_cursor_endpoint_permissions_manifests,
@@ -18,6 +26,7 @@ from tools.posture import (
 from tools.posture.rules import (
     insecure_transport,
     mcp_auto_approve,
+    mcp_header_credential,
     mutable_install,
     skill_capability,
 )
@@ -35,20 +44,15 @@ COVERAGE_BASELINE = {"installed": "partial", "declared": "partial"}
 # EVIDENCE: a tree containing only `.claude/agents/` declares a Claude Code
 # agent, not a Cursor one, and treating a compat-read path as evidence would
 # emit a phantom near-empty Cursor BOM for every Claude-only repository.
-# `.agents/skills/` is the one exception — Cursor is currently the only
-# registered kind that reads it, so it *is* evidence (revisit if a Codex kind
-# lands). A bare `mcp.json`/`.mcp.json` is excluded for the same reason
+# `.agents/skills/` is evidence for every registered kind that reads it
+# (ADR-0058). Codex and Devin CLI read the same directory and count it as
+# evidence too. A bare `mcp.json`/`.mcp.json` is excluded for the same reason
 # `_DECLARED_EVIDENCE_PATTERNS` excludes it in `claude_code.py`: no kind owns
 # it exclusively.
 #
-# Mirrors `_COMMAND_EXTENSIONS` in `tools/cursor_commands.py` and
-# `_AGENT_EXTENSIONS` in `tools/cursor_subagents.py` exactly (same mirroring
-# `tools/parsers/__init__.py` already does for its own registry counts) so a
-# file extension composition never loads — e.g. `.cursor/commands/README.rst`
-# — can't stand alone as evidence of a declared Cursor agent.
-_CURSOR_COMMAND_EXTENSIONS = (".md", ".txt")
-_CURSOR_AGENT_EXTENSIONS = (".md", ".mdc", ".markdown")
-
+# The evidence globs use the shared command and subagent extensions. A file
+# those resolvers never load is not evidence of a declared Cursor agent. For
+# example, `.cursor/commands/README.rst` is not evidence.
 _DECLARED_EVIDENCE_PATTERNS: tuple[str, ...] = (
     ".cursor/mcp.json",
     "*/.cursor/mcp.json",
@@ -58,10 +62,10 @@ _DECLARED_EVIDENCE_PATTERNS: tuple[str, ...] = (
     "*/.cursor/skills/*/SKILL.md",
     ".agents/skills/*/SKILL.md",
     "*/.agents/skills/*/SKILL.md",
-    *(f".cursor/commands/*{ext}" for ext in _CURSOR_COMMAND_EXTENSIONS),
-    *(f"*/.cursor/commands/*{ext}" for ext in _CURSOR_COMMAND_EXTENSIONS),
-    *(f".cursor/agents/*{ext}" for ext in _CURSOR_AGENT_EXTENSIONS),
-    *(f"*/.cursor/agents/*{ext}" for ext in _CURSOR_AGENT_EXTENSIONS),
+    *(f".cursor/commands/*{ext}" for ext in COMMAND_EXTENSIONS),
+    *(f"*/.cursor/commands/*{ext}" for ext in COMMAND_EXTENSIONS),
+    *(f".cursor/agents/*{ext}" for ext in SUBAGENT_EXTENSIONS),
+    *(f"*/.cursor/agents/*{ext}" for ext in SUBAGENT_EXTENSIONS),
     ".cursor-plugin/plugin.json",
     "*/.cursor-plugin/plugin.json",
 )
@@ -119,13 +123,10 @@ def declared_evidence(scan_root: Path, *, include_gitignored: bool = False) -> P
     inside an ignored directory is invisible to both unless
     `--include-gitignored` is set.
     """
-    spec = None if include_gitignored else load_gitignore_spec(scan_root)
     realized_roots = _realized_plugin_roots(scan_root, include_gitignored=include_gitignored)
-    for path in iter_unignored_files(scan_root, spec):
-        try:
-            rel = path.relative_to(scan_root).as_posix()
-        except ValueError:
-            continue
+    for rel, path, _spec in iter_unignored_relative_files(
+        scan_root, include_gitignored=include_gitignored
+    ):
         if _matches_evidence(rel, path, realized_roots):
             return path
     return None
@@ -157,49 +158,15 @@ def resolve_config_root(config_dir: Path | None = None) -> Path:
 
 
 def discover(ctx: DiscoveryContext) -> list[AgentInstance]:
-    if ctx.source == "installed":
-        return _discover_installed(ctx)
-    return _discover_declared(ctx)
-
-
-def _discover_installed(ctx: DiscoveryContext) -> list[AgentInstance]:
-    """The runtime's own config root existing is the evidence (ADR-0044).
-
-    An installed runtime with no configuration is a real agent with zero
-    components, so an empty directory still yields an instance here — the
-    asymmetry with `declared` is deliberate.
-    """
-    root = resolve_config_root(ctx.config_dir)
-    if not root.is_dir():
-        return []
-    return [
-        AgentInstance(
-            kind_id=KIND_ID,
-            display_name=DISPLAY_NAME,
-            source="installed",
-            root_label=ROOT_LABEL,
-            coverage_baseline=COVERAGE_BASELINE["installed"],
-            config_root=root,
-            project_root=ctx.project_root,
-        )
-    ]
-
-
-def _discover_declared(ctx: DiscoveryContext) -> list[AgentInstance]:
-    if ctx.scan_root is None:
-        return []
-    if declared_evidence(ctx.scan_root, include_gitignored=ctx.include_gitignored) is None:
-        return []
-    return [
-        AgentInstance(
-            kind_id=KIND_ID,
-            display_name=DISPLAY_NAME,
-            source="declared",
-            root_label=ROOT_LABEL,
-            coverage_baseline=COVERAGE_BASELINE["declared"],
-            scan_root=ctx.scan_root,
-        )
-    ]
+    return discover_singleton(
+        ctx,
+        kind_id=KIND_ID,
+        display_name=DISPLAY_NAME,
+        root_label=ROOT_LABEL,
+        coverage_baseline=COVERAGE_BASELINE,
+        resolve_root=resolve_config_root,
+        evidence=declared_evidence,
+    )
 
 
 def _compose(
@@ -212,6 +179,22 @@ def _compose(
     from tools.graph_build_cursor import build_cursor_graph
 
     return build_cursor_graph(agent, include_gitignored=include_gitignored, warnings=warnings)
+
+
+def _builtins(agent: AgentInstance) -> Builtins:
+    """The skills Cursor syncs into its vendor root (ADR-0076), the same root
+    ADR-0052 keeps out of the composition. Read, not listed: Cursor rewrites it."""
+    assert agent.config_root is not None
+    vendor = agent.config_root / "skills-cursor"
+    if not vendor.is_dir():
+        return Builtins()
+    names = {
+        ref.name
+        for manifest in sorted(vendor.rglob("SKILL.md"))
+        for ref in claude_skill.parse(manifest)
+        if ref.name
+    }
+    return Builtins(skills=tuple(sorted(names)))
 
 
 KIND = AgentKind(
@@ -232,6 +215,7 @@ KIND = AgentKind(
             mutable_install.RULE_ID,
             skill_capability.RULE_ID,
             mcp_auto_approve.RULE_ID,
+            mcp_header_credential.RULE_ID,
         }
     ),
     manifest_patterns=tuple(HOST_AGNOSTIC_REGISTRY) + tuple(CURSOR_MANIFEST_REGISTRY),
@@ -244,4 +228,5 @@ KIND = AgentKind(
         collect_cursor_endpoint_mcp_manifests,
         collect_cursor_endpoint_permissions_manifests,
     ),
+    builtins=_builtins,
 )

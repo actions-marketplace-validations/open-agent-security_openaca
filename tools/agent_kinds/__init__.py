@@ -3,8 +3,9 @@
 A *kind* is what reads a composition (ADR-0044): two runtimes are the same kind
 only if they read the same surface with the same schema. A kind declares its
 discovery, composition, cardinality, coverage baseline per composition source,
-node-key root label, display label, and posture-rule allowlist. Of that, only the
-kind id and the resolved coverage reach a BOM.
+node-key root label, display label, posture-rule allowlist, and the sub-agents and
+skills it provides itself. Of that, only the kind id, the resolved coverage and
+those built-ins (ADR-0076) reach a BOM.
 
 Discovery returns a *list* of `AgentInstance`. That is the property that cannot be
 retrofitted, so it is a list even while every registered kind is a singleton.
@@ -13,6 +14,7 @@ retrofitted, so it is a list even while every registered kind is a singleton.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
@@ -55,6 +57,17 @@ InstalledPostureCollector = Callable[..., list[tuple[Path, dict]]]
 InstalledPostureCollectors = tuple[InstalledPostureCollector, InstalledPostureCollector]
 
 COMPOSITION_SOURCES: frozenset[str] = frozenset({"installed", "declared"})
+
+
+@dataclass(frozen=True)
+class Builtins:
+    """The sub-agents and skills an agent provides itself (ADR-0076). Listed on
+    the BOM root, never as components: nothing installed them and nothing can
+    remove them."""
+
+    agents: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
+
 
 _SLUG_UNSAFE = re.compile(r"[^a-z0-9._-]+")
 
@@ -169,6 +182,9 @@ class AgentKind:
     # input depend on another's manifest shape. `None` means the kind has no
     # such surfaces — every existing kind is unaffected.
     extra_installed_posture_collectors: Mapping[str, InstalledPostureCollector] | None = None
+    # What an installed agent of this kind provides itself. `None` means the
+    # kind lists none.
+    builtins: Callable[[AgentInstance], Builtins] | None = None
 
     def __post_init__(self) -> None:
         """A typo in an allowlist would silently disable an intended rule rather
@@ -183,6 +199,19 @@ class AgentKind:
             raise ValueError(
                 f"kind {self.id!r} allowlists unknown posture rule id(s): {sorted(unknown)}"
             )
+
+
+def xdg_base_dir(variable: str, default: Path) -> Path:
+    """`$<variable>` when it is an absolute path, else `default`.
+
+    Shared by Devin and OpenCode. A relative value is ignored: the XDG
+    base-directory specification treats one as invalid, and OpenCode
+    resolves one against its working directory, which a scan cannot know.
+    """
+    value = os.environ.get(variable)
+    if value and Path(value).is_absolute():
+        return Path(value)
+    return default
 
 
 def matches_evidence(rel: str, patterns: tuple[str, ...]) -> bool:
@@ -200,10 +229,62 @@ def matches_evidence(rel: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
-def _registry() -> tuple[AgentKind, ...]:
-    from tools.agent_kinds import claude_code, codex, cursor
+def discover_singleton(
+    ctx: DiscoveryContext,
+    *,
+    kind_id: str,
+    display_name: str,
+    root_label: str,
+    coverage_baseline: Mapping[str, str],
+    resolve_root: Callable[[Path | None], Path],
+    evidence: Callable[..., Path | None],
+    record_root_override: bool = False,
+) -> list[AgentInstance]:
+    """Discover one singleton kind from its config root or declared evidence.
 
-    return (claude_code.KIND, cursor.KIND, codex.KIND)
+    Every registered kind used the same two steps. An installed runtime with
+    an empty config directory is still an agent (ADR-0044). A missing
+    directory yields nothing. A declared scan yields one instance only when
+    `evidence` finds a file. `record_root_override` is for a kind whose
+    `--config-dir` flag relocates that root. Other kinds leave the flag false,
+    because their resolver ignores the directory.
+    """
+    if ctx.source == "installed":
+        root = resolve_root(ctx.config_dir)
+        if not root.is_dir():
+            return []
+        return [
+            AgentInstance(
+                kind_id=kind_id,
+                display_name=display_name,
+                source="installed",
+                root_label=root_label,
+                coverage_baseline=coverage_baseline["installed"],
+                config_root=root,
+                project_root=ctx.project_root,
+                config_root_overridden=record_root_override and ctx.config_dir is not None,
+            )
+        ]
+    if ctx.scan_root is None:
+        return []
+    if evidence(ctx.scan_root, include_gitignored=ctx.include_gitignored) is None:
+        return []
+    return [
+        AgentInstance(
+            kind_id=kind_id,
+            display_name=display_name,
+            source="declared",
+            root_label=root_label,
+            coverage_baseline=coverage_baseline["declared"],
+            scan_root=ctx.scan_root,
+        )
+    ]
+
+
+def _registry() -> tuple[AgentKind, ...]:
+    from tools.agent_kinds import claude_code, codex, cursor, devin_cli, opencode, pi
+
+    return (claude_code.KIND, cursor.KIND, codex.KIND, devin_cli.KIND, pi.KIND, opencode.KIND)
 
 
 REGISTRY: tuple[AgentKind, ...] = _registry()
@@ -243,6 +324,15 @@ def build_agent_graph(
     return kind_for(agent.kind_id).compose(
         agent, include_gitignored=include_gitignored, warnings=warnings
     )
+
+
+def builtins_of(agent: AgentInstance) -> Builtins:
+    """What `agent` provides itself, for an installed agent only: a repository
+    declares what it adds to an agent, and the agent's own are not part of it."""
+    read = kind_for(agent.kind_id).builtins
+    if agent.source != "installed" or read is None:
+        return Builtins()
+    return read(agent)
 
 
 def resolve_coverage(baseline: str, *, evidence_gaps: int) -> str:

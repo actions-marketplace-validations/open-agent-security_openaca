@@ -1,14 +1,21 @@
-"""The Claude Code kind. The only registered kind (ADR-0044)."""
+"""The Claude Code kind (ADR-0044)."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-from tools.agent_kinds import AgentInstance, AgentKind, DiscoveryContext, matches_evidence
+from tools.agent_kinds import (
+    AgentInstance,
+    AgentKind,
+    Builtins,
+    DiscoveryContext,
+    discover_singleton,
+    matches_evidence,
+)
 from tools.graph import Graph
 from tools.parsers import REGISTRY as _MANIFEST_REGISTRY
-from tools.parsers.gitignore import iter_unignored_files, load_gitignore_spec
+from tools.parsers.gitignore import iter_unignored_relative_files
 from tools.posture import (
     collect_endpoint_mcp_manifests,
     collect_endpoint_settings_manifests,
@@ -60,12 +67,9 @@ def declared_evidence(scan_root: Path, *, include_gitignored: bool = False) -> P
     composition never disagree about what is in scope. A declaration inside an
     ignored directory is invisible to both unless `--include-gitignored` is set.
     """
-    spec = None if include_gitignored else load_gitignore_spec(scan_root)
-    for path in iter_unignored_files(scan_root, spec):
-        try:
-            rel = path.relative_to(scan_root).as_posix()
-        except ValueError:
-            continue
+    for rel, path, _spec in iter_unignored_relative_files(
+        scan_root, include_gitignored=include_gitignored
+    ):
         if _matches_evidence(rel):
             return path
     return None
@@ -82,49 +86,16 @@ def resolve_config_root(config_dir: Path | None) -> Path:
 
 
 def discover(ctx: DiscoveryContext) -> list[AgentInstance]:
-    if ctx.source == "installed":
-        return _discover_installed(ctx)
-    return _discover_declared(ctx)
-
-
-def _discover_installed(ctx: DiscoveryContext) -> list[AgentInstance]:
-    """The runtime's own config root existing is the evidence (ADR-0044).
-
-    An installed runtime with no configuration is a real agent with zero
-    components, so an empty directory still yields an instance here — the
-    asymmetry with `declared` is deliberate.
-    """
-    root = resolve_config_root(ctx.config_dir)
-    if not root.is_dir():
-        return []
-    return [
-        AgentInstance(
-            kind_id=KIND_ID,
-            display_name=DISPLAY_NAME,
-            source="installed",
-            root_label=ROOT_LABEL,
-            coverage_baseline=COVERAGE_BASELINE["installed"],
-            config_root=root,
-            project_root=ctx.project_root,
-        )
-    ]
-
-
-def _discover_declared(ctx: DiscoveryContext) -> list[AgentInstance]:
-    if ctx.scan_root is None:
-        return []
-    if declared_evidence(ctx.scan_root, include_gitignored=ctx.include_gitignored) is None:
-        return []
-    return [
-        AgentInstance(
-            kind_id=KIND_ID,
-            display_name=DISPLAY_NAME,
-            source="declared",
-            root_label=ROOT_LABEL,
-            coverage_baseline=COVERAGE_BASELINE["declared"],
-            scan_root=ctx.scan_root,
-        )
-    ]
+    return discover_singleton(
+        ctx,
+        kind_id=KIND_ID,
+        display_name=DISPLAY_NAME,
+        root_label=ROOT_LABEL,
+        coverage_baseline=COVERAGE_BASELINE,
+        resolve_root=resolve_config_root,
+        evidence=declared_evidence,
+        record_root_override=True,
+    )
 
 
 def _compose(
@@ -146,6 +117,7 @@ def _compose(
             project_root=agent.project_root,
             include_gitignored=include_gitignored,
             warnings=warnings,
+            config_root_overridden=agent.config_root_overridden,
         )
     assert agent.scan_root is not None
     return build_rooted_graph(
@@ -158,6 +130,71 @@ def _compose(
     )
 
 
+# Shipped inside the executable, so no scan of the filesystem can see them
+# (ADR-0076). Read from Claude Code 2.1.283: each sub-agent is a definition
+# with `source:"built-in"`, each skill a bundled-skill registration. A name
+# that appears there only as example frontmatter in the plugin-authoring docs
+# is not one. `output-style-setup` shipped in earlier releases, and sessions
+# recorded then still name it.
+_BUILTINS = Builtins(
+    agents=(
+        "Explore",
+        "Plan",
+        "claude",
+        "claude-code-guide",
+        "comment-thread-analyst",
+        "fork",
+        "general-purpose",
+        "output-style-setup",
+        "statusline-setup",
+        "web-fetch",
+        "worker",
+        "workflow-subagent",
+    ),
+    skills=(
+        "artifact-capabilities",
+        "artifact-components",
+        "artifact-dashboard",
+        "artifact-data-table",
+        "artifact-design",
+        "artifact-diagramming",
+        "artifact-explainer",
+        "artifact-pr-review",
+        "artifact-report",
+        "batch",
+        "claude-api",
+        "claude-code-docs",
+        "claude-in-chrome",
+        "code-review",
+        "commit",
+        "cowork-plugin",
+        "dataviz",
+        "debug",
+        "design",
+        "design-sync",
+        "doc",
+        "doctor",
+        "explain-usage",
+        "fewer-permission-prompts",
+        "keybindings-help",
+        "loop",
+        "memory-types",
+        "pr",
+        "prototype",
+        "run",
+        "run-skill-generator",
+        "schedule",
+        "setup-claude",
+        "simplify",
+        "update-config",
+        "verify",
+        "whiteboard",
+        "workflow-authoring",
+        "workshop",
+    ),
+)
+
+
 KIND = AgentKind(
     id=KIND_ID,
     display_name=DISPLAY_NAME,
@@ -167,11 +204,8 @@ KIND = AgentKind(
     discover=discover,
     compose=_compose,
     posture_rules=None,  # None = every rule applies; an allowlist is per-kind
-    # The kind's declared manifest surface is today's whole registry and all
-    # four posture collectors — byte-identical to what `scan endpoint`/`scan
-    # repo` already read, since Claude Code is still the only kind. A future
-    # second kind registers its own subset here instead of these module-level
-    # functions being called unconditionally for every agent regardless of kind.
+    # The original registry is host-agnostic patterns plus Claude Code's own.
+    # Each other kind registers its own manifest patterns and collectors.
     manifest_patterns=tuple(_MANIFEST_REGISTRY),
     repo_surface=CLAUDE_CODE_SURFACE,
     posture_manifest_collectors=(collect_mcp_manifests, collect_settings_manifests),
@@ -179,4 +213,5 @@ KIND = AgentKind(
         collect_endpoint_mcp_manifests,
         collect_endpoint_settings_manifests,
     ),
+    builtins=lambda _agent: _BUILTINS,
 )

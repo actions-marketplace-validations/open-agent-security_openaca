@@ -11,7 +11,14 @@ from dataclasses import replace
 from typing import Any
 
 from tools.active_in import active_in
-from tools.component_ref import ComponentRef, canonical_component_identity
+from tools.component_ref import (
+    ComponentRef,
+    bom_ref_for,
+    canonical_component_identity,
+    component_path_entries,
+    component_type_for,
+    declared_by_for,
+)
 from tools.posture.finding import PostureFinding, Standards
 from tools.posture.immutability import is_mutable_reference
 
@@ -49,19 +56,14 @@ def check_mutable_install(
                 confidence=CONFIDENCE,
                 component=_component_for(ref, install_source),
                 active_in=active_in(ref, agent_kind=agent_kind),
-                declared_by=_declared_by_for(ref),
+                declared_by=declared_by_for(ref),
                 component_path=_component_path_for(ref, install_source),
                 standards=_standards_for(ref),
                 remediation=REMEDIATION,
-                bom_ref=_bom_ref_for(ref),
+                bom_ref=bom_ref_for(ref),
             )
         )
     return findings
-
-
-def _bom_ref_for(ref: ComponentRef) -> str | None:
-    value = (ref.extra or {}).get("bom_ref")
-    return value if isinstance(value, str) and value else None
 
 
 def _mutable_install_source_for(ref: ComponentRef) -> str | None:
@@ -92,7 +94,7 @@ def _mutable_install_source_for(ref: ComponentRef) -> str | None:
 
 def _component_for(ref: ComponentRef, install_source: str) -> dict[str, Any]:
     component: dict[str, Any] = {
-        "type": _component_type_for(ref),
+        "type": component_type_for(ref),
         "name": _format_component(ref, install_source),
     }
     identity = canonical_component_identity(ref)
@@ -103,35 +105,11 @@ def _component_for(ref: ComponentRef, install_source: str) -> dict[str, Any]:
     return component
 
 
-def _declared_by_for(ref: ComponentRef) -> dict | None:
-    declared_by = (ref.extra or {}).get("declared_by")
-    if isinstance(declared_by, dict):
-        return dict(declared_by)
-    if ref.source_manifest:
-        return {"kind": "manifest", "path": ref.source_manifest}
-    return None
-
-
 def _component_path_for(ref: ComponentRef, install_source: str) -> list[dict[str, str]]:
-    component_path = (ref.extra or {}).get("component_path")
-    if isinstance(component_path, list):
-        out = []
-        for item in component_path:
-            if isinstance(item, dict):
-                typ = item.get("type")
-                name = item.get("name")
-                if isinstance(typ, str) and isinstance(name, str):
-                    out.append({"type": typ, "name": name})
-        if out:
-            return out
-    return [{"type": _component_type_for(ref), "name": _format_component(ref, install_source)}]
-
-
-def _component_type_for(ref: ComponentRef) -> str:
-    extra_type = (ref.extra or {}).get("component_type")
-    if isinstance(extra_type, str) and extra_type:
-        return extra_type
-    return "component"
+    recorded = component_path_entries(ref)
+    if recorded is not None:
+        return recorded
+    return [{"type": component_type_for(ref), "name": _format_component(ref, install_source)}]
 
 
 def _format_component(ref: ComponentRef, install_source: str) -> str:

@@ -5,10 +5,17 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from tools.agent_kinds import AgentInstance, AgentKind, DiscoveryContext, matches_evidence
+from tools.agent_kinds import (
+    AgentInstance,
+    AgentKind,
+    Builtins,
+    DiscoveryContext,
+    discover_singleton,
+    matches_evidence,
+)
 from tools.graph import Graph
 from tools.parsers import CODEX_MANIFEST_REGISTRY, HOST_AGNOSTIC_REGISTRY
-from tools.parsers.gitignore import iter_unignored_files, load_gitignore_spec
+from tools.parsers.gitignore import iter_unignored_relative_files
 from tools.posture import (
     collect_codex_endpoint_mcp_manifests,
     collect_codex_mcp_manifests,
@@ -19,6 +26,7 @@ from tools.posture import (
 from tools.posture.rules import (
     command_policy_allow,
     insecure_transport,
+    mcp_header_credential,
     mutable_install,
     project_trust,
     skill_capability,
@@ -114,13 +122,10 @@ def _matches_evidence(rel: str, path: Path, realized_roots: list[Path]) -> bool:
 
 def declared_evidence(scan_root: Path, *, include_gitignored: bool = False) -> Path | None:
     """The first file proving this tree declares a Codex agent, else None."""
-    spec = None if include_gitignored else load_gitignore_spec(scan_root)
     realized_roots = _realized_plugin_roots(scan_root, include_gitignored=include_gitignored)
-    for path in iter_unignored_files(scan_root, spec):
-        try:
-            rel = path.relative_to(scan_root).as_posix()
-        except ValueError:
-            continue
+    for rel, path, _spec in iter_unignored_relative_files(
+        scan_root, include_gitignored=include_gitignored
+    ):
         if _matches_evidence(rel, path, realized_roots):
             return path
     return None
@@ -167,51 +172,16 @@ def resolve_shared_skills_root(config_dir: Path | None = None) -> Path:
 
 
 def discover(ctx: DiscoveryContext) -> list[AgentInstance]:
-    if ctx.source == "installed":
-        return _discover_installed(ctx)
-    return _discover_declared(ctx)
-
-
-def _discover_installed(ctx: DiscoveryContext) -> list[AgentInstance]:
-    """The runtime's own config root existing is the evidence (ADR-0044).
-
-    An installed runtime with no configuration is a real agent with zero
-    components, so an empty directory still yields an instance — the asymmetry
-    with `declared` is deliberate.
-    """
-    root = resolve_config_root(ctx.config_dir)
-    if not root.is_dir():
-        return []
-    return [
-        AgentInstance(
-            kind_id=KIND_ID,
-            display_name=DISPLAY_NAME,
-            source="installed",
-            root_label=ROOT_LABEL,
-            coverage_baseline=COVERAGE_BASELINE["installed"],
-            config_root=root,
-            project_root=ctx.project_root,
-            config_root_overridden=ctx.config_dir is not None,
-        )
-    ]
-
-
-def _discover_declared(ctx: DiscoveryContext) -> list[AgentInstance]:
-    if ctx.scan_root is None:
-        return []
-    evidence = declared_evidence(ctx.scan_root, include_gitignored=ctx.include_gitignored)
-    if evidence is None:
-        return []
-    return [
-        AgentInstance(
-            kind_id=KIND_ID,
-            display_name=DISPLAY_NAME,
-            source="declared",
-            root_label=ROOT_LABEL,
-            coverage_baseline=COVERAGE_BASELINE["declared"],
-            scan_root=ctx.scan_root,
-        )
-    ]
+    return discover_singleton(
+        ctx,
+        kind_id=KIND_ID,
+        display_name=DISPLAY_NAME,
+        root_label=ROOT_LABEL,
+        coverage_baseline=COVERAGE_BASELINE,
+        resolve_root=resolve_config_root,
+        evidence=declared_evidence,
+        record_root_override=True,
+    )
 
 
 def _compose(
@@ -242,6 +212,19 @@ def _compose(
     )
 
 
+# The agent roles Codex defines itself, read from Codex 0.157.1. Its skills are
+# read from the marker-bearing root instead of listed, as ADR-0055 excludes
+# them: a list drifts where the marker does not.
+_BUILTIN_AGENTS = ("awaiter", "default", "explorer", "worker")
+
+
+def _builtins(agent: AgentInstance) -> Builtins:
+    from tools.graph_build import codex_system_skill_names
+
+    assert agent.config_root is not None
+    return Builtins(agents=_BUILTIN_AGENTS, skills=codex_system_skill_names(agent.config_root))
+
+
 KIND = AgentKind(
     id=KIND_ID,
     display_name=DISPLAY_NAME,
@@ -258,6 +241,7 @@ KIND = AgentKind(
     posture_rules=frozenset(
         {
             insecure_transport.RULE_ID,
+            mcp_header_credential.RULE_ID,
             mutable_install.RULE_ID,
             skill_capability.RULE_ID,
             command_policy_allow.RULE_ID,
@@ -277,4 +261,5 @@ KIND = AgentKind(
         command_policy_allow.RULE_ID: collect_codex_rules_manifests,
         project_trust.RULE_ID: collect_codex_project_trust_manifests,
     },
+    builtins=_builtins,
 )

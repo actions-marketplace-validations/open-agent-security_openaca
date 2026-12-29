@@ -12,11 +12,12 @@ this module) and never `tools.agent_kinds` (ADR-0044's one-way dependency).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from tools.parsers import agent_plugins, claude_plugin
+from tools.parsers import agent_plugins, claude_plugin, devin_config
 from tools.parsers.claude_command_agent import Kind
 
 
@@ -39,7 +40,12 @@ class PluginFormat:
     manifest_dir: str
     manifest_filename: str
     detect: Callable[[dict], bool]
-    parse: Callable[[Path], list] | None = None
+    parse: Callable[..., list] | None = None
+    # Whether this candidate, once present, decides the root on its own: it
+    # qualifies, or the root is no plugin at all, never a lower-precedence
+    # format's. Devin falls back to a Claude manifest only "if there's no
+    # `.devin-plugin/plugin.json`", so its own manifest sets this.
+    blocks_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,8 +63,40 @@ class BundledLayout:
     skills_dir: str
     mcp_filenames: tuple[str, ...]
     hooks_filename: str
-    commands_dir: str
+    # `None` when the kind has no commands surface at all (Devin: slash
+    # commands are generated from skills, never read from a directory), as
+    # opposed to a `str` default subdir that simply may not exist on disk.
+    commands_dir: str | None
     agents_dir: str
+    # Directory-form subagent filenames, tried in this precedence order, for
+    # a kind whose `agents_dir` holds `<name>/<filename>` profiles (Devin:
+    # `agents/<name>/AGENT.md`) alongside flat `<name>.md` files. Empty for a
+    # kind that is flat-only (Cursor, Claude Code, Codex).
+    agent_directory_filenames: tuple[str, ...] = ()
+    # Devin's manifest `skills` field (string or array) REPLACES the default
+    # `skills/` directory rather than adding to it, and `[]` disables skill
+    # loading for the plugin entirely (docs.devin.ai/cli/extensibility/
+    # plugins/overview). `False` for every other kind, whose own manifest
+    # `skills` field (unverified either way) keeps the existing additive
+    # behavior rather than risk changing it on a guess.
+    skills_field_overrides_default: bool = False
+    # Cursor loads each declared skills directory that exists and skips one that
+    # does not (Cursor CLI 2026.10.22). Devin loads none when one entry is
+    # invalid, which is the default. Read only with
+    # `skills_field_overrides_default`.
+    skills_field_entries_independent: bool = False
+    # Devin's manifest `mcpServers` field selects the plugin's MCP sources:
+    # a file, a list of files, `{paths, exclusive}` or an inline map, with the
+    # root convention read last unless suppressed and the first source winning
+    # (`devin_config.plugin_mcp_refs`, from Devin's bundled plugin docs).
+    # `False` for every other kind, which keeps its additive behavior.
+    mcp_servers_field_selects_sources: bool = False
+    # Whether a bundled agent's frontmatter can declare components of its own
+    # (Claude Code's `mcpServers` and `hooks`). Devin's subagent frontmatter
+    # is `name`, `description`, `model`, `allowed-tools`/`tools` and
+    # `max-nesting` only, so a Devin plugin agent contributes itself alone.
+    agents_declare_components: bool = True
+    inline_hooks_use_file_envelope: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,9 +231,8 @@ _CURSOR_PLUGIN_FORMAT = PluginFormat(
 )
 
 # The portable Agent Plugins format, `plugin.json` at the candidate root
-# itself — `manifest_dir=""` is the one shape `_resolve_plugin_format`/
-# `_find_plugin_roots` in `tools/graph_build.py` special-case: no subdirectory
-# level, the manifest sits directly in the plugin root.
+# itself. An empty `manifest_dir` means the file sits in the plugin root.
+# `plugin_root_for_manifest` maps that file back to the root.
 _AGENT_PLUGINS_FORMAT = PluginFormat(
     manifest_dir="",
     manifest_filename="plugin.json",
@@ -237,6 +274,10 @@ CURSOR_SURFACE = RepoSurface(
         hooks_filename="hooks/hooks.json",
         commands_dir="commands",
         agents_dir="agents",
+        # docs/specs/cursor-agent-kind.md "Folder discovery": a manifest field
+        # replaces discovery, and `"skills": []` loads no skills.
+        skills_field_overrides_default=True,
+        skills_field_entries_independent=True,
     ),
     # Unused by Cursor's own composer — carried for dataclass completeness,
     # matching CLAUDE_CODE_SURFACE's values so a stray read isn't silently
@@ -287,10 +328,11 @@ CODEX_SURFACE = RepoSurface(
         hooks_filename="hooks/hooks.json",
         commands_dir="commands",
         agents_dir="agents",
+        inline_hooks_use_file_envelope=True,
     ),
     # `None`, not `"config.toml"`: Codex's settings-equivalent is TOML, read
     # directly by `tools/parsers/codex_config.py` (via
-    # `_add_codex_declared_config_mcps`/`_add_codex_declared_config_hooks`),
+    # `_add_codex_declared_config_surfaces`),
     # not the JSON-only `claude_settings.parse` this field feeds. Naming it
     # here routed every `.codex/config.toml` through `json.loads`, turning a
     # valid Codex repo's own config into a spurious parse-failure gap.
@@ -318,6 +360,112 @@ CODEX_SURFACE = RepoSurface(
     # and its own spec flags that list as drift-prone.
     excluded_skill_dirs=(),
     settings_rel=None,
+    manifest_optional=False,
+    excludes_plugin_owned_content=True,
+)
+
+
+# Devin's documented plugin-name rule: lowercase alphanumerics separated by a
+# single `-` or `.`. The canonical copy — `graph_build_devin.py` imports this
+# one rather than keeping its own, so the grammar used to accept a store
+# lockfile entry and the grammar used to qualify a declared manifest can never
+# drift apart.
+DEVIN_PLUGIN_NAME = re.compile(r"^[a-z0-9]+(?:[-.][a-z0-9]+)*$")
+
+# A directory-form subagent's file, in Devin's documented precedence
+# (`docs/specs/devin-cli-agent-kind.md`). The canonical copy, imported by
+# `graph_build_devin.py` for native composition and used below for a
+# plugin's bundled `agents/` directory.
+DEVIN_AGENT_DIRECTORY_FILENAMES: tuple[str, ...] = (
+    "AGENT.md",
+    "AGENTS.md",
+    "agent.md",
+    "agents.md",
+)
+
+
+def _detect_devin_plugin_manifest(data: dict) -> bool:
+    """Only `name` is required (Devin's plugin docs), but Devin itself
+    rejects a name outside its own grammar — the same one `_store_plugin_name`
+    enforces for a lockfile entry — so a manifest Devin would not load must
+    not qualify here either."""
+    name = data.get("name")
+    if not isinstance(name, str) or DEVIN_PLUGIN_NAME.fullmatch(name) is None:
+        return False
+    # "An invalid entry fails the whole manifest" for `skills`, unlike
+    # `mcpServers`, whose invalid field only disables MCP: a manifest Devin
+    # rejects realizes no plugin at all.
+    return "skills" not in data or devin_config.plugin_skills_field_is_valid(data["skills"])
+
+
+def _detect_devin_agent_plugins_manifest(data: dict) -> bool:
+    return agent_plugins.manifest_schema_version(data, best_effort=True) is not None
+
+
+def _parse_devin_agent_plugins(path: Path, *, strict: bool = False) -> list:
+    return agent_plugins.parse(path, strict=strict, best_effort=True)
+
+
+# The Agent Plugins format as Devin reads it: "an unrecognized `$schema`
+# version is warned about and the plugin still loads best-effort", under
+# 1.0.0's rules. Cursor's copy stays exact.
+_DEVIN_AGENT_PLUGINS_FORMAT = PluginFormat(
+    manifest_dir="",
+    manifest_filename="plugin.json",
+    detect=_detect_devin_agent_plugins_manifest,
+    parse=_parse_devin_agent_plugins,
+)
+
+#: Every host's reading of the portable Agent Plugins format: a realized
+#: candidate in this set routes through `agent_plugins.parse`.
+AGENT_PLUGINS_FORMATS = (_AGENT_PLUGINS_FORMAT, _DEVIN_AGENT_PLUGINS_FORMAT)
+
+
+# Devin CLI's own plugin format, `.devin-plugin/plugin.json`. The manifest is
+# the shape `claude_plugin.parse` already reads.
+_DEVIN_PLUGIN_FORMAT = PluginFormat(
+    manifest_dir=".devin-plugin",
+    manifest_filename="plugin.json",
+    detect=_detect_devin_plugin_manifest,
+    parse=claude_plugin.parse,
+    blocks_fallback=True,
+)
+
+DEVIN_SURFACE = RepoSurface(
+    config_dir=".devin",
+    # Devin's documented manifest precedence: `.devin-plugin/plugin.json` >
+    # `.claude-plugin/plugin.json` > root `plugin.json` (Agent Plugins). The
+    # Claude format is Claude Code's own object; the Agent Plugins one is
+    # Devin's best-effort reading of a version it does not recognize.
+    plugin_formats=(
+        _DEVIN_PLUGIN_FORMAT,
+        CLAUDE_CODE_SURFACE.plugin_formats[0],
+        _DEVIN_AGENT_PLUGINS_FORMAT,
+    ),
+    # Devin's plugin layout: `skills/`, `agents/`, a root `hooks.json` and a
+    # root `.mcp.json`. The Agent Plugins format's root `mcp.json` is read by
+    # that format's own parser, not through this layout. No `commands/`:
+    # Devin generates `/<plugin>:<skill>` slash commands from skills, it does
+    # not read a commands directory, so representing one here would report a
+    # component from an unrelated `commands/` folder a plugin happens to ship.
+    bundled=BundledLayout(
+        skills_dir="skills",
+        mcp_filenames=(".mcp.json",),
+        hooks_filename="hooks.json",
+        commands_dir=None,
+        agents_dir="agents",
+        agent_directory_filenames=DEVIN_AGENT_DIRECTORY_FILENAMES,
+        skills_field_overrides_default=True,
+        mcp_servers_field_selects_sources=True,
+        agents_declare_components=False,
+    ),
+    # Devin's repo surfaces are walked by `tools/graph_build_devin.py`, not
+    # through the `config_dir`-shaped helpers, so the fields below that only
+    # those helpers read carry absences.
+    settings_filename=None,
+    project_skills_subdir="skills",
+    standalone_mcp_filenames=(),
+    command_agent_surfaces=(),
     manifest_optional=False,
     excludes_plugin_owned_content=True,
 )

@@ -16,6 +16,7 @@ from tools.graph import Graph
 from tools.lint import UPSTREAM_ID_RE
 from tools.marketplace import key as marketplace_key
 from tools.overlays import id_set
+from tools.parsers.claude_settings import _split_plugin_key
 from tools.posture import KNOWN_RULE_IDS
 from tools.severity import derive_severity_label
 
@@ -103,6 +104,19 @@ class VulnerabilityGate:
     severity_at_least: str | None = None
     ids: frozenset[str] = frozenset()
 
+    def __post_init__(self) -> None:
+        # A consumer can build a gate from its own copy of the policy
+        # parameters, where the floor is written as `high`. Normalize it here
+        # so `matches_vulnerability_gate` never meets a floor it cannot rank.
+        floor = self.severity_at_least
+        if floor is None:
+            return
+        if not isinstance(floor, str) or floor.upper() not in _SEVERITY_ORDER:
+            raise PolicyValidationError(
+                "policy.risk_gates.vulnerabilities.severity_at_least must be a severity"
+            )
+        object.__setattr__(self, "severity_at_least", floor.upper())
+
 
 @dataclass(frozen=True)
 class RiskGates:
@@ -141,6 +155,7 @@ class Decision:
     blocked: bool
     reasons: tuple[str, ...]
     risk_reasons: tuple[str, ...] = ()
+    rule_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -250,22 +265,26 @@ def apply_risk_gates(
         record.get("id"): record for record in advisories if isinstance(record.get("id"), str)
     }
 
+    gate = policy.risk_gates.vulnerabilities
     for ref, advisory_id in advisory_matches:
         advisory = advisory_by_id.get(advisory_id)
-        if advisory is None or not _matches_vulnerability_gate(
-            policy.risk_gates.vulnerabilities, advisory
-        ):
+        if advisory is None or gate is None or not matches_vulnerability_gate(gate, advisory):
             continue
         subject_index = _subject_index_for_ref(ref, resolved)
         if subject_index is not None:
-            _block_subject(decisions, subject_index, f"vulnerability {advisory_id}")
+            _block_subject(
+                decisions,
+                subject_index,
+                f"vulnerability {advisory_id}",
+                "risk_gates.vulnerabilities",
+            )
 
     for ref, rule_id in posture_matches:
         if rule_id not in policy.risk_gates.posture_rule_ids:
             continue
         subject_index = _subject_index_for_ref(ref, resolved)
         if subject_index is not None:
-            _block_subject(decisions, subject_index, f"posture {rule_id}")
+            _block_subject(decisions, subject_index, f"posture {rule_id}", "risk_gates.posture")
 
     return _component_decisions(resolved, decisions)
 
@@ -346,13 +365,10 @@ def _parse_targets(
                     raise PolicyValidationError(
                         f"{target_label}.plugin must be a non-empty plugin@marketplace string"
                     )
-                # Matches the `<plugin>@<marketplace>` key format
-                # `installed_plugins.json` itself uses (see
-                # `tools.parsers.claude_install._split_plugin_key`): split on
-                # the last "@" so a scoped plugin name (`@scope/plugin`) stays
-                # intact while `foo@`, `@marketplace`, and other malformed
-                # inputs are rejected instead of silently admitted.
-                name, _, marketplace_part = plugin.rpartition("@")
+                # Same split as `installed_plugins.json` keys. A missing name
+                # or marketplace (`foo@`, `@marketplace`, a bare name) is
+                # rejected instead of admitted.
+                name, marketplace_part = _split_plugin_key(plugin)
                 if not name or not marketplace_part:
                     raise PolicyValidationError(
                         f"{target_label}.plugin must be a non-empty plugin@marketplace string"
@@ -476,7 +492,7 @@ def _category(ref: ComponentRef) -> ComponentCategory | None:
         return "mcps"
     if component_type == "plugin":
         return "plugins"
-    if component_type == "skill":
+    if component_type in {"skill", "command"}:
         return "skills"
     return None
 
@@ -501,13 +517,19 @@ def _admission_decision(policy: Policy, subject: PolicySubject) -> Decision:
             controlled_by_plugin=False,
             blocked=blocked,
             reasons=(f"skills default: {policy.skills_default}",),
+            rule_paths=("admission.skills.default",),
         )
     rule = policy.mcps if category == "mcps" else policy.plugins
-    matches = _matching_targets(subject.ref, rule)
-    blocked = any(state == "blocked" for state in matches) or (
+    matches: list[tuple[str, str]] = []
+    for state, targets in (("allowed", rule.allowed), ("blocked", rule.blocked)):
+        for index, target in enumerate(targets):
+            if _target_matches(subject.ref, target):
+                matches.append((state, f"admission.{category}.{state}[{index}]"))
+                break
+    blocked = any(state == "blocked" for state, _ in matches) or (
         not matches and rule.default == "blocked"
     )
-    reasons = tuple(f"admission {state}" for state in matches) or (
+    reasons = tuple(f"admission {state}" for state, _ in matches) or (
         f"{category} default: {rule.default}",
     )
     return Decision(
@@ -517,16 +539,11 @@ def _admission_decision(policy: Policy, subject: PolicySubject) -> Decision:
         controlled_by_plugin=False,
         blocked=blocked,
         reasons=reasons,
+        rule_paths=tuple(
+            path for state, path in matches if state == ("blocked" if blocked else "allowed")
+        )
+        or (f"admission.{category}.default",),
     )
-
-
-def _matching_targets(ref: ComponentRef, rule: AdmissionRule) -> list[AdmissionDefault]:
-    result: list[AdmissionDefault] = []
-    if any(_target_matches(ref, target) for target in rule.allowed):
-        result.append("allowed")
-    if any(_target_matches(ref, target) for target in rule.blocked):
-        result.append("blocked")
-    return result
 
 
 def _target_matches(ref: ComponentRef, target: McpTarget | PluginTarget) -> bool:
@@ -551,16 +568,27 @@ def _target_matches(ref: ComponentRef, target: McpTarget | PluginTarget) -> bool
             and f"{ref.name}@{marketplace}" == target.plugin
         )
     source = extra.get("marketplace_source")
-    return (
-        isinstance(source, str)
-        and isinstance(target.marketplace, str)
-        and marketplace_key(source) == marketplace_key(target.marketplace)
-    )
-
-
-def _matches_vulnerability_gate(gate: VulnerabilityGate | None, advisory: dict[str, Any]) -> bool:
-    if gate is None:
+    if not isinstance(source, str) or not isinstance(target.marketplace, str):
         return False
+    try:
+        source_key = marketplace_key(source)
+    except ValueError:
+        # Local Codex marketplaces have paths rather than source URLs.
+        return False
+    return source_key == marketplace_key(target.marketplace)
+
+
+def matches_vulnerability_gate(gate: VulnerabilityGate, advisory: dict[str, Any]) -> bool:
+    """Does one OSV-shaped advisory match the vulnerability risk gate?
+
+    `apply_risk_gates` calls this for every matched advisory, so a consumer
+    calling it gets the evaluator's answer. An id in `gate.ids` matches the
+    advisory's id or any alias, whatever its severity. Otherwise the advisory
+    matches when its derived severity is at or above `gate.severity_at_least`.
+    Raises `PolicyEvaluationError` when that floor is set, no id matched, and
+    the advisory has neither an upstream severity label nor a parseable CVSS
+    vector.
+    """
     if gate.ids & id_set(advisory):
         return True
     if gate.severity_at_least is None:
@@ -570,8 +598,8 @@ def _matches_vulnerability_gate(gate: VulnerabilityGate | None, advisory: dict[s
         # Neither an upstream `database_specific.severity` label nor a
         # parseable CVSS vector is available. Treating this as "below
         # threshold" would let a component pass unblocked on missing data,
-        # not evidence of low risk (mirrors the non-queryable-component
-        # fail-closed rule: "not evidence that it is clean").
+        # not evidence of low risk. Unlike an unsupported lookup coordinate,
+        # this is a matched advisory whose configured gate cannot be evaluated.
         raise PolicyEvaluationError(
             f"cannot evaluate severity_at_least gate: {advisory.get('id')} has no upstream "
             "severity label or parseable CVSS vector"
@@ -672,12 +700,15 @@ def _component_decisions(
                 blocked=subject_decision.blocked,
                 reasons=reasons,
                 risk_reasons=subject_decision.risk_reasons,
+                rule_paths=subject_decision.rule_paths,
             )
         )
     return result
 
 
-def _block_subject(decisions: list[Decision], subject_index: int, reason: str) -> None:
+def _block_subject(
+    decisions: list[Decision], subject_index: int, reason: str, rule_path: str
+) -> None:
     current = decisions[subject_index]
     decisions[subject_index] = Decision(
         ref=current.ref,
@@ -687,4 +718,7 @@ def _block_subject(decisions: list[Decision], subject_index: int, reason: str) -
         blocked=True,
         reasons=(*current.reasons, reason),
         risk_reasons=(*current.risk_reasons, reason),
+        rule_paths=tuple(
+            dict.fromkeys((*(current.rule_paths if current.blocked else ()), rule_path))
+        ),
     )

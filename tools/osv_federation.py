@@ -35,10 +35,10 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
 
 from tools.component_ref import ComponentRef
 from tools.identity import match_coordinates
+from tools.matcher import _normalize_git_repo
 from tools.overlays import id_set
 
 _QUERYBATCH_URL = "https://api.osv.dev/v1/querybatch"
@@ -121,23 +121,6 @@ def collect_osv_queries(refs: list[ComponentRef]) -> list[OsvQuery]:
             continue
         seen.add(query.key)
         out.append(query)
-    return out
-
-
-def collect_target_purls(refs: list[ComponentRef]) -> list[str]:
-    """Deduplicated package PURLs still queried through OSV's PURL path.
-
-    Kept for callers/tests that only need the package-query subset. Git and
-    Docker source identities may still have internal PURLs, but OSV does not
-    accept those generic PURL forms.
-    """
-    out: list[str] = []
-    for query in collect_osv_queries(refs):
-        package = query.payload.get("package")
-        if isinstance(package, dict):
-            purl = package.get("purl")
-            if isinstance(purl, str):
-                out.append(purl)
     return out
 
 
@@ -276,18 +259,19 @@ def _record_has_git_repo(record: dict[str, Any], repo: str) -> bool:
     return False
 
 
-def _normalize_git_repo(repo: str) -> str:
-    parsed = urlparse(repo)
-    if parsed.netloc:
-        normalized = f"{parsed.netloc}{parsed.path}"
-    else:
-        normalized = repo
-    return normalized.rstrip("/").removesuffix(".git").lower()
-
-
 def _get_vuln(vuln_id: str) -> dict[str, Any]:
     """GET /v1/vulns/<id> → full advisory record."""
     return _get_json(_VULN_URL.format(id=vuln_id))
+
+
+def _urlopen_json(req: urllib.request.Request) -> Any:
+    try:
+        with urllib.request.urlopen(req, timeout=_TIMEOUT_SECONDS) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # urlopen raises before the `with` can close the error response.
+        exc.close()
+        raise
 
 
 def _post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -295,11 +279,9 @@ def _post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _urlopen_json(req)
 
 
 def _get_json(url: str) -> dict[str, Any]:
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _urlopen_json(req)

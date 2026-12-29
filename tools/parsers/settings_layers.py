@@ -152,9 +152,8 @@ def load(
 def default_managed_dir() -> Path:
     """Where an administrator's Claude Code policy lands, per platform.
 
-    Matches `tools/policy_cli.py`'s own `_default_managed_settings_dir` — that
-    is where OpenACA *writes* policy, so reading anywhere else would mean the
-    tool could not see settings it had just installed.
+    `compile_endpoint_policy` writes the policy artifact in this directory.
+    A scan that reads a different directory misses settings OpenACA just wrote.
     """
     system = platform.system()
     if system == "Darwin":
@@ -162,6 +161,32 @@ def default_managed_dir() -> Path:
     if system == "Windows":
         return Path("C:/Program Files/ClaudeCode")
     return Path("/etc/claude-code")
+
+
+def settings_paths_by_scope(
+    install_root: Path,
+    project_root: Path | None,
+    *,
+    project_config_dir: str = ".claude",
+) -> dict[Scope, Path | None]:
+    """The file that stands for each settings scope.
+
+    Callers attribute a component to the file of the scope that declared it.
+    `project` and `local` are ``None`` when `project_root` is ``None``.
+    """
+    project_dir = None if project_root is None else project_root / project_config_dir
+    return {
+        # An administrator's system-wide policy. It can declare `mcpServers`
+        # and `hooks`, so skipping it reported an MDM-managed endpoint's
+        # composition as complete while missing components it genuinely has.
+        # Provenance points at the base file even when a `managed-settings.d`
+        # drop-in supplied the value — the scope is what identity keys on, and
+        # the merged layer has one representative path.
+        "managed": default_managed_dir() / "managed-settings.json",
+        "user": install_root / "settings.json",
+        "project": None if project_dir is None else project_dir / "settings.json",
+        "local": None if project_dir is None else project_dir / "settings.local.json",
+    }
 
 
 def load_managed(

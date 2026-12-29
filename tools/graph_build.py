@@ -37,8 +37,10 @@ from tools.parsers import (
     claude_settings,
     claude_skill,
     codex_agent,
+    codex_apps,
     codex_config,
     codex_rules,
+    devin_config,
     hooks_json,
     mcp_json,
     package_json,
@@ -165,10 +167,13 @@ def _make_normalizer(
       `project_root`, `endpoint/<rel>` under `install_root`. A path under neither
       falls back to the absolute path (last resort).
 
-    `extra_roots` are additional labeled roots checked (longest path first, so a
-    nested root wins over an ancestor) after `project_root` and before
-    `install_root`. Claude Code passes none; a second kind with more than one
-    config root threads them here instead of forking the normalizer.
+    `extra_roots` are additional labeled roots, compared alongside
+    `install_root` itself by path length (longest first) so a nested root wins
+    over an ancestor — this is what lets `install_root` win over an
+    `extra_roots` entry that happens to be one of its ancestors (e.g. Claude
+    Code's default `install_root` is `<home>/.claude`, nested under the `home`
+    extra root used for `~/.claude.json`), rather than only disambiguating
+    extra roots from each other. Checked after `project_root`.
     """
     # Keep BOTH the logical (un-resolved) and resolved forms of each root.
     # Resolved roots make prefix-matching symlink-stable for genuinely-nested
@@ -180,10 +185,12 @@ def _make_normalizer(
     # relativize the logical path against the logical root FIRST, and only fall
     # back to the resolved/resolved match.
     target_r = target.resolve()
-    install_r = install_root.resolve()
     project_r = project_root.resolve() if project_root is not None else None
-    extra_roots_sorted = sorted(
-        ((label, root, root.resolve()) for label, root in extra_roots),
+    endpoint_roots_sorted = sorted(
+        (
+            (label, root, root.resolve())
+            for label, root in (*extra_roots, (root_label, install_root))
+        ),
         key=lambda entry: len(str(entry[1])),
         reverse=True,
     )
@@ -215,13 +222,10 @@ def _make_normalizer(
             rel = _rel(abs_path, project_root, project_r)
             if rel is not None:
                 return f"project/{rel}"
-        for label, root_logical, root_resolved in extra_roots_sorted:
+        for label, root_logical, root_resolved in endpoint_roots_sorted:
             rel = _rel(abs_path, root_logical, root_resolved)
             if rel is not None:
                 return f"{label}/{rel}"
-        rel = _rel(abs_path, install_root, install_r)
-        if rel is not None:
-            return f"{root_label}/{rel}"
         return abs_path
 
     return normalize
@@ -259,9 +263,14 @@ def build_graph(
     include_gitignored: bool = False,
     warnings: list[str] | None = None,
 ) -> Graph:
-    """Legacy place-rooted graph. Retained for `tools/remote/collector.py`, whose
-    upload contract keeps `endpoint/` labels and the `openaca:target` root ref
-    until the collector is migrated to agent discovery."""
+    """Legacy place-rooted graph: `endpoint/` labels and an `openaca:target`
+    root ref rather than an agent root.
+
+    Dead production code. Its only production caller was the removed
+    hosted-service client, which kept this shape for its upload contract;
+    nothing in `tools/` or `openaca/` calls it now, and every remaining caller
+    is a test. Kept pending a decision because deleting it cascades into
+    `tools/bom.py`'s schema-0.4 branch, which is still live by another path."""
     return build_rooted_graph(
         target,
         mode,
@@ -284,6 +293,7 @@ def build_rooted_graph(
     warnings: list[str] | None = None,
     surface: RepoSurface = CLAUDE_CODE_SURFACE,
     endpoint_surface: EndpointSurface = CLAUDE_CODE_ENDPOINT,
+    config_root_overridden: bool = False,
 ) -> Graph:
     if mode not in ("repo", "endpoint"):
         raise ValueError(f"unknown mode: {mode!r}")
@@ -294,7 +304,21 @@ def build_rooted_graph(
     # root so node keys — which become CycloneDX bom-refs — are reproducible.
     # The gitignore root (`root_dir`/`root_spec`) and the normalize root derive
     # from the same scan root; they're separate concerns threaded in parallel.
-    normalize = _make_normalizer(mode, Path(target), Path(target), project_root, root_label)
+    # `effective_mcp_refs` reads the legacy `~/.claude.json` outside
+    # `install_root` only for the unoverridden default `~/.claude`
+    # (ADR-0054). The normalizer uses that same test. An explicit
+    # `--config-dir` that happens to equal `$HOME` must not share this
+    # root's path with "home": `_make_normalizer`'s stable sort would key
+    # every ordinary file under it as `home/...` instead of
+    # `<root_label>/...`, and bom-refs would depend on where that root is
+    # mounted.
+    is_default_root = claude_install.is_unoverridden_default_claude_root(
+        Path(target), config_root_overridden=config_root_overridden
+    )
+    extra_roots = (("home", Path.home()),) if mode == "endpoint" and is_default_root else ()
+    normalize = _make_normalizer(
+        mode, Path(target), Path(target), project_root, root_label, extra_roots=extra_roots
+    )
     # ADR-0039 launch resolution context, set per-branch below.
     attach_root_dir: Path | None = None
     attach_root_spec: GitIgnoreSpec | None = None
@@ -308,6 +332,7 @@ def build_rooted_graph(
             normalize,
             surface=endpoint_surface,
             warnings=graph.warnings,
+            config_root_overridden=config_root_overridden,
         )
         # Endpoint has no single repo root; installed artifacts are not
         # gitignore-filtered (parity with the descent's root_dir=None behavior).
@@ -384,7 +409,6 @@ def finalize_graph(
         normalize,
         name_index,
         project_root=project_root,
-        include_gitignored=attach_include_gitignored,
         project_root_include_gitignored=include_gitignored,
         root_dir=root_dir,
         root_spec=root_spec,
@@ -410,6 +434,7 @@ def _seed_endpoint(
     *,
     surface: EndpointSurface = CLAUDE_CODE_ENDPOINT,
     warnings: list[str] | None = None,
+    config_root_overridden: bool = False,
 ) -> None:
     """Endpoint mode: the target's children are seeded from resolved Claude
     config, not a filesystem glob. Recursive descent (the SAME `descend` used
@@ -456,7 +481,7 @@ def _seed_endpoint(
                 if warnings is not None:
                     record_gap(warnings, "enabledPlugins keys must be plugin@marketplace strings")
                 continue
-            plugin_name, marketplace = claude_install._split_plugin_key(plugin_key)
+            plugin_name, marketplace = claude_settings._split_plugin_key(plugin_key)
             if not plugin_name or not marketplace:
                 if warnings is not None:
                     warnings.append("enabledPlugins keys must be plugin@marketplace strings")
@@ -490,7 +515,15 @@ def _seed_endpoint(
         by_scope=by_scope,
     )
 
-    _seed_remote_mcps(graph, target, install_root, project_root, by_scope, normalize)
+    _seed_remote_mcps(
+        graph,
+        target,
+        install_root,
+        project_root,
+        by_scope,
+        normalize,
+        config_root_overridden=config_root_overridden,
+    )
 
 
 def _seed_shared_endpoint_surfaces(
@@ -630,7 +663,7 @@ def _seed_active_plugins(
         if warning is not None and warnings is not None:
             warnings.append(f"{plugin_key}: {warning}")
 
-        plugin_name, marketplace = claude_install._split_plugin_key(plugin_key)
+        plugin_name, marketplace = claude_settings._split_plugin_key(plugin_key)
         version = entry.get("version")
         if version is not None and not isinstance(version, str):
             if warnings is not None:
@@ -642,33 +675,27 @@ def _seed_active_plugins(
             continue
         component_identity = claude_install._plugin_identity(plugin_name, marketplace)
         try:
-            marketplace_source = claude_install._marketplace_source(layers, "endpoint", marketplace)
+            marketplace_source = claude_install._marketplace_source(
+                layers, "endpoint", marketplace, install_root=lockfile_path.parent.parent
+            )
         except ValueError as exc:
             if warnings is not None:
                 warnings.append(f"plugin {plugin_key}: invalid marketplace source ({exc})")
             marketplace_source = None
-        extra = {
-            "component_type": "plugin",
-            "declared_by": {"kind": "skill_lock", "path": str(lockfile_path)},
-            "component_path": [{"type": "plugin", "name": plugin_name}],
-            "gitCommitSha": entry.get("gitCommitSha"),
-            "installPath": entry.get("installPath"),
-            "marketplace": marketplace,
-            "scope": entry.get("scope"),
-        }
-        if marketplace_source is not None:
-            extra["marketplace_source"] = marketplace_source
 
-        # Carry the same plugin metadata `parse_install` emitted so endpoint
-        # renderers (gitCommitSha display, per-plugin tier-2 coverage) and
-        # posture rules (mutable-install-reference) keep working off the ref.
-        self_ref = ComponentRef(
-            name=plugin_name,
+        # Same plugin metadata `parse_install` emits, so endpoint renderers
+        # (gitCommitSha display, per-plugin tier-2 coverage) and posture rules
+        # (mutable-install-reference) keep working off the ref.
+        self_ref = claude_install._installed_plugin_ref(
+            plugin_name=plugin_name,
             version=version,
             component_identity=component_identity,
-            source_manifest=str(lockfile_path),
-            source_locator=f"$.plugins.{plugin_key}[{index}]",
-            extra=extra,
+            lockfile_path=lockfile_path,
+            plugin_key=plugin_key,
+            index=index,
+            entry=entry,
+            marketplace=marketplace,
+            marketplace_source=marketplace_source,
         )
         plugin_node = Node(key=occurrence_key(self_ref, normalize), kind="plugin", ref=self_ref)
         _add_child(graph, target, plugin_node)
@@ -713,23 +740,12 @@ def _seed_remote_mcps(
     project_root: Path | None,
     by_scope: dict,
     normalize: SourceNormalizer,
+    *,
+    config_root_overridden: bool = False,
 ) -> None:
-    scope_to_settings_path = {
-        # An administrator's system-wide policy. It can declare `mcpServers`
-        # and `hooks`, so skipping it reported an MDM-managed endpoint's
-        # composition as complete while missing components it genuinely has.
-        # Provenance points at the base file even when a `managed-settings.d`
-        # drop-in supplied the value — the scope is what identity keys on, and
-        # the merged layer has one representative path.
-        "managed": settings_layers.default_managed_dir() / "managed-settings.json",
-        "user": install_root / "settings.json",
-        "project": (project_root / ".claude" / "settings.json")
-        if project_root is not None
-        else None,
-        "local": (project_root / ".claude" / "settings.local.json")
-        if project_root is not None
-        else None,
-    }
+    scope_to_settings_path = settings_layers.settings_paths_by_scope(
+        install_root, project_root, project_config_dir=".claude"
+    )
     for scope in SCOPE_PRECEDENCE:
         settings_path = scope_to_settings_path.get(scope)
         if settings_path is None:
@@ -757,12 +773,9 @@ def _seed_remote_mcps(
             node = Node(key=occurrence_key(ref, normalize), kind="mcp_server", ref=ref)
             _add_child(graph, target, node)
 
-    # Standalone .mcp.json: user-scoped (<install_root>/.mcp.json) and
-    # project-scoped (<project_root>/.mcp.json) — parity with
-    # _walk_direct_components in claude_install.
+    # Preserve legacy install-root declarations. The native/project resolver
+    # below selects project .mcp.json alongside native local/user entries.
     mcp_paths: list[Path] = [install_root / ".mcp.json"]
-    if project_root is not None:
-        mcp_paths.append(project_root / ".mcp.json")
     for mcp_path in mcp_paths:
         if not mcp_path.is_file():
             continue
@@ -771,6 +784,18 @@ def _seed_remote_mcps(
                 continue
             node = Node(key=occurrence_key(ref, normalize), kind="mcp_server", ref=ref)
             _add_child(graph, target, node)
+
+    for ref in _safe_parse(
+        graph,
+        lambda _path: claude_install.effective_mcp_refs(
+            install_root, project_root, config_root_overridden=config_root_overridden
+        ),
+        install_root / ".claude.json",
+    ):
+        if _component_type(ref) == "mcp_server":
+            _add_child(
+                graph, target, Node(key=occurrence_key(ref, normalize), kind="mcp_server", ref=ref)
+            )
 
 
 def _seed_direct_components(
@@ -836,22 +861,11 @@ def _seed_direct_components(
     if not surface.seeds_hooks:
         return
     by_scope = by_scope or {}
-    scope_to_settings_path = {
-        # An administrator's system-wide policy. It can declare `mcpServers`
-        # and `hooks`, so skipping it reported an MDM-managed endpoint's
-        # composition as complete while missing components it genuinely has.
-        # Provenance points at the base file even when a `managed-settings.d`
-        # drop-in supplied the value — the scope is what identity keys on, and
-        # the merged layer has one representative path.
-        "managed": settings_layers.default_managed_dir() / "managed-settings.json",
-        "user": install_root / "settings.json",
-        "project": (project_root / surface.project_config_dir / "settings.json")
-        if project_root is not None
-        else None,
-        "local": (project_root / surface.project_config_dir / "settings.local.json")
-        if project_root is not None
-        else None,
-    }
+    scope_to_settings_path = settings_layers.settings_paths_by_scope(
+        install_root,
+        project_root,
+        project_config_dir=surface.project_config_dir,
+    )
     for scope in SCOPE_PRECEDENCE:
         settings_path = scope_to_settings_path.get(scope)
         if settings_path is None:
@@ -866,12 +880,7 @@ def _seed_direct_components(
         except ValueError as exc:
             graph.record_gap(f"could not parse {settings_path}: {exc}")
             continue
-        for ref in hook_refs:
-            component_type = _component_type(ref)
-            if not isinstance(component_type, str):
-                continue
-            node = Node(key=occurrence_key(ref, normalize), kind=component_type, ref=ref)
-            _add_child(graph, target, node)
+        _add_component_refs(graph, target, hook_refs, normalize)
 
 
 def _iter_skill_subdirs_following_symlinks(graph: Graph, skills_dir: Path) -> list[Path]:
@@ -1066,12 +1075,14 @@ def descend(
     here (Task 2.3). Endpoint mode is Task 2.4.
     """
     if parent.kind == "target":
-        # Plugins are discovered at ANY depth (parity with parse_repo, which
+        # Plugins are discovered at ANY depth (parity with parse_repo_grouped, which
         # matches `.claude-plugin/plugin.json` anywhere in the tree). Each plugin
         # root is a boundary handoff: the plugin owns its entire subtree, so its
         # bundled skills/deps hang off the plugin node, never off the target
         # (single-parent invariant).
-        plugin_roots = _find_plugin_roots(directory, surface, include_gitignored=include_gitignored)
+        plugin_roots = _find_plugin_roots(
+            directory, surface, include_gitignored=include_gitignored, record_gap=graph.record_gap
+        )
         # Only directories that actually produced a plugin node own their
         # subtree. A malformed/empty `plugin.json` yields no node, so its dir
         # must NOT be excluded from sibling discovery — otherwise one bad
@@ -1097,7 +1108,6 @@ def descend(
             directory,
             normalize=normalize,
             exclude_under=realized_roots,
-            include_gitignored=include_gitignored,
             root_dir=root_dir,
             root_spec=root_spec,
             surface=surface,
@@ -1113,7 +1123,6 @@ def descend(
                 parent,
                 directory,
                 normalize,
-                include_gitignored=include_gitignored,
                 root_dir=root_dir,
                 root_spec=root_spec,
             )
@@ -1123,7 +1132,6 @@ def descend(
             directory,
             normalize,
             exclude_under=realized_roots,
-            include_gitignored=include_gitignored,
             root_dir=root_dir,
             root_spec=root_spec,
             surface=surface,
@@ -1153,7 +1161,6 @@ def descend(
                 parent,
                 directory,
                 normalize,
-                include_gitignored=include_gitignored,
                 root_dir=root_dir,
                 root_spec=root_spec,
             )
@@ -1163,7 +1170,6 @@ def descend(
             parent,
             directory,
             normalize,
-            include_gitignored=include_gitignored,
             root_dir=root_dir,
             root_spec=root_spec,
         )
@@ -1179,6 +1185,7 @@ def _resolve_plugin_format(
     *,
     eval_root: Path | None = None,
     spec: GitIgnoreSpec | None = None,
+    record_gap: Callable[[str], None] | None = None,
 ) -> PluginFormat | None:
     """The single decider of which `PluginFormat` governs `directory`: the
     first candidate in `surface.plugin_formats` **list order** (precedence,
@@ -1195,6 +1202,10 @@ def _resolve_plugin_format(
     `eval_root`/`spec` default to `None` (no gitignore filtering), matching
     endpoint-mode callers (installed artifacts are not repo source).
 
+    A present candidate that fails `detect` but `blocks_fallback` leaves the
+    root with no plugin. That is a surface the agent read and refused, not an
+    absent one, so composition passes `record_gap` to have it said.
+
     This is the one routine both plugin-root discovery (`_find_plugin_roots`)
     and manifest-path re-derivation (`_resolve_plugin_manifest`) call, so the
     two can never disagree about which manifest governs a given root.
@@ -1208,10 +1219,33 @@ def _resolve_plugin_format(
         try:
             data = json.loads(manifest.read_text())
         except (OSError, ValueError, UnicodeDecodeError):
-            continue
+            data = None
         if isinstance(data, dict) and fmt.detect(data):
             return fmt
+        if fmt.blocks_fallback:
+            if record_gap is not None:
+                record_gap(
+                    f"could not parse {manifest}: not a plugin manifest the agent loads, "
+                    "and while it is present no fallback manifest is read"
+                )
+            return None
     return None
+
+
+def _plugin_root_for_manifest(path: Path, fmt: PluginFormat) -> Path | None:
+    """The plugin root of `path` when it is this format's manifest.
+
+    A manifest directory keeps the file one level below the root. An
+    empty manifest directory keeps the file in the root. `None` means
+    this file is not the format's manifest.
+    """
+    if path.name != fmt.manifest_filename:
+        return None
+    if fmt.manifest_dir:
+        if path.parent.name != fmt.manifest_dir:
+            return None
+        return path.parent.parent
+    return path.parent
 
 
 def _plugin_manifest_path(directory: Path, fmt: PluginFormat) -> Path:
@@ -1219,10 +1253,14 @@ def _plugin_manifest_path(directory: Path, fmt: PluginFormat) -> Path:
 
 
 def _find_plugin_roots(
-    directory: Path, surface: RepoSurface, *, include_gitignored: bool = False
+    directory: Path,
+    surface: RepoSurface,
+    *,
+    include_gitignored: bool = False,
+    record_gap: Callable[[str], None] | None = None,
 ) -> list[tuple[Path, PluginFormat]]:
     """Plugin roots are dirs containing one of `surface.plugin_formats`'
-    `<manifest_dir>/<manifest_filename>`, at ANY depth (parity with parse_repo).
+    `<manifest_dir>/<manifest_filename>`, at ANY depth (parity with parse_repo_grouped).
     Discovery uses the same gitignore-aware walk as project-skill discovery so
     we skip `node_modules/`, `.git/`, gitignored dirs. Returns each plugin
     root paired with the `PluginFormat` `_resolve_plugin_format` picked for it
@@ -1233,24 +1271,18 @@ def _find_plugin_roots(
     candidate_roots: dict[Path, Path] = {}  # resolved -> logical
     for path in iter_unignored_files(directory, spec):
         for fmt in surface.plugin_formats:
-            if path.name != fmt.manifest_filename:
+            root = _plugin_root_for_manifest(path, fmt)
+            if root is None:
                 continue
-            if fmt.manifest_dir:
-                if path.parent.name != fmt.manifest_dir:
-                    continue
-                root = path.parent.parent
-            else:
-                # manifest_dir="": the manifest sits directly in the plugin
-                # root (e.g. Agent Plugins' root `plugin.json`), not nested
-                # one level down.
-                root = path.parent
             resolved = root.resolve()
             if resolved not in candidate_roots:
                 candidate_roots[resolved] = root
             break
     roots: list[tuple[Path, PluginFormat]] = []
     for root in candidate_roots.values():
-        fmt = _resolve_plugin_format(root, surface, eval_root=directory, spec=spec)
+        fmt = _resolve_plugin_format(
+            root, surface, eval_root=directory, spec=spec, record_gap=record_gap
+        )
         if fmt is not None:
             roots.append((root, fmt))
     return sorted(roots, key=lambda entry: entry[0])
@@ -1263,7 +1295,6 @@ def _attach_mcp_launch_deps(
     name_index: dict[tuple[str, str], Path],
     *,
     project_root: Path | None = None,
-    include_gitignored: bool = False,
     project_root_include_gitignored: bool = False,
     root_dir: Path | None = None,
     root_spec: GitIgnoreSpec | None = None,
@@ -1309,13 +1340,11 @@ def _attach_mcp_launch_deps(
         # Project-scoped MCPs (effective_scan_root is project_root) use the
         # project-root gitignore context, matching project-skills and project
         # name-index filtering. Install-root MCPs use the endpoint-wide context
-        # (include_gitignored=True; installed artifacts are never filtered).
+        # the caller threaded. Installed artifacts are not gitignore-filtered.
         if effective_scan_root is not scan_root:
-            eff_include = project_root_include_gitignored
             eff_root = project_root
             eff_spec = project_root_spec
         else:
-            eff_include = include_gitignored
             eff_root = root_dir
             eff_spec = root_spec
         before = {e.child for e in graph.edges if e.parent == mcp.key}
@@ -1324,7 +1353,6 @@ def _attach_mcp_launch_deps(
             mcp,
             resolved,
             normalize,
-            include_gitignored=eff_include,
             root_dir=eff_root,
             root_spec=eff_spec,
         )
@@ -1365,7 +1393,12 @@ def build_manifest_name_index(
     """
     spec = None if include_gitignored else load_gitignore_spec(scan_root)
     index: dict[tuple[str, str], Path] = {}
-    for path in iter_unignored_files(scan_root, spec):
+    for path in iter_unignored_files(
+        scan_root,
+        spec,
+        names=frozenset({"package.json", "pyproject.toml"}),
+        exclude_dirs=_NAME_INDEX_DEP_DIRS,
+    ):
         try:
             rel_dir_parts = path.relative_to(scan_root).parts[:-1]
         except ValueError:
@@ -1465,7 +1498,6 @@ def _add_project_skills(
     normalize: SourceNormalizer,
     project_root: Path | None = None,
     stamp_provenance: bool = False,
-    include_gitignored: bool = False,
     root_dir: Path | None = None,
     root_spec: GitIgnoreSpec | None = None,
     surface: RepoSurface = CLAUDE_CODE_SURFACE,
@@ -1481,13 +1513,13 @@ def _add_project_skills(
     skills inside any of those subtrees belong to the plugin branch
     (single-parent invariant), so they are skipped here to avoid double-discovery.
     """
-    eval_root, spec = _ignore_context(directory, include_gitignored, root_dir, root_spec)
+    eval_root, spec = _ignore_context(directory, root_dir, root_spec)
     # The walk yields paths relative to `directory`; ignore checks evaluate
     # relative to `eval_root` (the scan root in repo mode). When the walk root and
     # eval root differ, evaluate the absolute path against eval_root.
     walk_spec = spec if eval_root == directory else None
     exclude_resolved = [p.resolve() for p in exclude_under] if exclude_under else []
-    for path in iter_unignored_files(directory, walk_spec):
+    for path in iter_unignored_files(directory, walk_spec, names=frozenset({"SKILL.md"})):
         if path.name != "SKILL.md" or not _is_project_skill_md(path, directory, surface):
             continue
         if _is_ignored_under(path, eval_root, spec):
@@ -1507,6 +1539,24 @@ def _add_project_skills(
         )
 
 
+def _matches_nested_skill_dir(parts: tuple[str, ...], surface: RepoSurface) -> bool:
+    """Whether `parts` sits under `<config>/<skills>/` at any depth.
+
+    Cursor's skill walk and a repo surface that sets `skill_config_dirs`
+    both use this test. One copy keeps a nested skill that one walk accepts
+    from being dropped by the other.
+    """
+    for i in range(len(parts) - 2):
+        if parts[i] not in surface.skill_config_dirs:
+            continue
+        if parts[i + 1] in surface.excluded_skill_dirs:
+            continue
+        if parts[i + 1] != surface.project_skills_subdir:
+            continue
+        return True
+    return False
+
+
 def _is_project_skill_md(
     path: Path, root: Path, surface: RepoSurface = CLAUDE_CODE_SURFACE
 ) -> bool:
@@ -1514,26 +1564,17 @@ def _is_project_skill_md(
 
     Claude Code (empty `skill_config_dirs`) is a one-level walk:
     `.../<config_dir>/<project_skills_subdir>/<name>/SKILL.md`. A kind that
-    sets `skill_config_dirs` (Codex) means recursive nesting beneath
-    `<config_dir>/<project_skills_subdir>/`, matching
-    `graph_build_cursor._is_cursor_skill_md`'s any-depth walk — this mirrors
-    that so `CODEX_MANIFEST_REGISTRY`'s `**/.codex/skills/**/SKILL.md` glob
-    and graph composition agree on what a Codex skill is.
+    sets `skill_config_dirs` (Codex) uses `_matches_nested_skill_dir`, the
+    same any-depth test Cursor's skill walk uses, so the
+    `**/.codex/skills/**/SKILL.md` registry glob and graph composition agree
+    on what a Codex skill is.
     """
     try:
         parts = path.relative_to(root).parts
     except ValueError:
         return False
     if surface.skill_config_dirs:
-        for i in range(len(parts) - 2):
-            if parts[i] not in surface.skill_config_dirs:
-                continue
-            if parts[i + 1] in surface.excluded_skill_dirs:
-                continue
-            if parts[i + 1] != surface.project_skills_subdir:
-                continue
-            return True
-        return False
+        return _matches_nested_skill_dir(parts, surface)
     # parts == (..., config_dir, project_skills_subdir, "<name>", "SKILL.md")
     return (
         len(parts) >= 4
@@ -1563,15 +1604,35 @@ def _add_bundled_skills(
     deduped.
     """
     skill_dirs: list[Path] = []
-    default_skills = resolve_within(directory, surface.bundled.skills_dir)
-    if default_skills is not None and default_skills.is_dir():
-        skill_dirs.append(default_skills)
-    eval_root, spec = _ignore_context(directory, False, root_dir, root_spec)
+    eval_root, spec = _ignore_context(directory, root_dir, root_spec)
     custom_skills = _plugin_custom_skills_field(directory, surface, eval_root=eval_root, spec=spec)
-    if isinstance(custom_skills, str):
-        custom_dir = resolve_within(directory, custom_skills)
-        if custom_dir is not None and custom_dir.is_dir():
-            skill_dirs.append(custom_dir)
+    if surface.bundled.skills_field_overrides_default and custom_skills is not None:
+        # An explicit `skills` field replaces the default directory outright
+        # rather than adding to it, and `[]` disables skill loading for this
+        # plugin entirely (Devin: docs.devin.ai/cli/extensibility/plugins/overview).
+        # One invalid entry fails the whole declaration -- Devin loads none of
+        # it rather than only the entries that do resolve -- so the directories
+        # are collected into a side list and only added once every entry has
+        # validated.
+        declared = custom_skills if isinstance(custom_skills, list) else [custom_skills]
+        declared_dirs: list[Path] = []
+        for entry in declared:
+            custom_dir = resolve_within(directory, entry) if isinstance(entry, str) else None
+            if custom_dir is None or not custom_dir.is_dir():
+                if surface.bundled.skills_field_entries_independent:
+                    continue
+                declared_dirs = []
+                break
+            declared_dirs.append(custom_dir)
+        skill_dirs.extend(declared_dirs)
+    else:
+        default_skills = resolve_within(directory, surface.bundled.skills_dir)
+        if default_skills is not None and default_skills.is_dir():
+            skill_dirs.append(default_skills)
+        if isinstance(custom_skills, str):
+            custom_dir = resolve_within(directory, custom_skills)
+            if custom_dir is not None and custom_dir.is_dir():
+                skill_dirs.append(custom_dir)
 
     seen_dirs: set[Path] = set()
     for skills_dir in skill_dirs:
@@ -1627,7 +1688,7 @@ def _add_skills_from_dir(
         plugin_root_resolved = plugin_root.resolve() if plugin_root is not None else None
     except (OSError, RuntimeError):
         return
-    eval_root, spec = _ignore_context(skills_dir, False, root_dir, root_spec)
+    eval_root, spec = _ignore_context(skills_dir, root_dir, root_spec)
     for skill_subdir in sorted(skills_dir.iterdir()):
         if skill_subdir.name.startswith("."):  # skip .DS_Store, .git, etc.
             continue
@@ -1696,7 +1757,7 @@ def _add_project_skills_from_dir_following_symlinks(
     """
     if not skills_dir.is_dir():
         return
-    eval_root, spec = _ignore_context(skills_dir, False, root_dir, root_spec)
+    eval_root, spec = _ignore_context(skills_dir, root_dir, root_spec)
     for skill_subdir in sorted(
         _iter_skill_subdirs_following_symlinks(graph, skills_dir), key=lambda p: str(p)
     ):
@@ -1759,6 +1820,26 @@ def _component_type(ref: ComponentRef) -> object:
     return (ref.extra or {}).get("component_type")
 
 
+def _add_component_refs(
+    graph: Graph,
+    parent: Node,
+    refs: list[ComponentRef],
+    normalize: SourceNormalizer,
+) -> None:
+    """Add one child for each ref that records a string component type.
+
+    A ref with no type, or a type that is not a string, stays out. Settings
+    hooks, Codex config hooks, standalone hooks files, and Devin hooks all
+    use this gate.
+    """
+    for ref in refs:
+        component_type = _component_type(ref)
+        if not isinstance(component_type, str):
+            continue
+        node = Node(key=occurrence_key(ref, normalize), kind=component_type, ref=ref)
+        _add_child(graph, parent, node)
+
+
 def _safe_parse(graph: Graph, parse, manifest: Path) -> list[ComponentRef]:
     """Run a leaf parser, recording and swallowing per-manifest failures.
 
@@ -1780,7 +1861,6 @@ def _add_dep_manifest_packages(
     directory: Path,
     normalize: SourceNormalizer,
     *,
-    include_gitignored: bool = False,
     root_dir: Path | None = None,
     root_spec: GitIgnoreSpec | None = None,
 ) -> None:
@@ -1799,7 +1879,7 @@ def _add_dep_manifest_packages(
     parsers produce them (`transitive=True` on lockfile refs) — only the
     file-selection logic is shared.
     """
-    eval_root, spec = _ignore_context(directory, include_gitignored, root_dir, root_spec)
+    eval_root, spec = _ignore_context(directory, root_dir, root_spec)
 
     def _present(filename: str) -> Path | None:
         manifest = directory / filename
@@ -1840,7 +1920,6 @@ def _add_dep_manifest_packages(
 
 def _ignore_context(
     directory: Path,
-    include_gitignored: bool,
     root_dir: Path | None,
     root_spec: GitIgnoreSpec | None,
 ) -> tuple[Path, GitIgnoreSpec | None]:
@@ -1901,7 +1980,6 @@ def _add_repo_standalone_components(
     normalize: SourceNormalizer,
     *,
     exclude_under: list[Path] | None = None,
-    include_gitignored: bool = False,
     root_dir: Path | None = None,
     root_spec: GitIgnoreSpec | None = None,
     surface: RepoSurface = CLAUDE_CODE_SURFACE,
@@ -1914,7 +1992,7 @@ def _add_repo_standalone_components(
     roots already descended from the target) so a plugin's bundled MCP/command
     surfaces stay under the plugin node (single-parent).
     """
-    eval_root, spec = _ignore_context(directory, include_gitignored, root_dir, root_spec)
+    eval_root, spec = _ignore_context(directory, root_dir, root_spec)
     walk_spec = spec if eval_root == directory else None
     exclude_resolved = [p.resolve() for p in exclude_under] if exclude_under else []
     for path in iter_unignored_files(directory, walk_spec):
@@ -2023,66 +2101,122 @@ def _add_bundled_plugin_surfaces(
     # or default-MCP resolution over an unignored lower-precedence one — the
     # same "gitignored candidate hides an unignored one" hazard the command/
     # subagent precedence resolvers guard against.
-    eval_root, spec = _ignore_context(plugin_root, False, root_dir, root_spec)
+    eval_root, spec = _ignore_context(plugin_root, root_dir, root_spec)
     plugin_data = _plugin_manifest_data(graph, plugin_root, surface, eval_root=eval_root, spec=spec)
     plugin_manifest_path = _resolve_plugin_manifest(
         plugin_root, surface, eval_root=eval_root, spec=spec
     )
+
+    def _resolves_to_dir(entry: object) -> bool:
+        resolved = resolve_within(plugin_root, entry) if isinstance(entry, str) else None
+        return resolved is not None and resolved.is_dir()
+
     # `field`, not `surface`: this loop is over manifest field NAMES and would
     # otherwise shadow the `RepoSurface` parameter it sits beside.
     for field in ("skills", "commands", "agents"):
         if field not in plugin_data:
             continue
         declared_path = plugin_data[field]
-        resolved = (
-            resolve_within(plugin_root, declared_path) if isinstance(declared_path, str) else None
-        )
-        if resolved is None or not resolved.is_dir():
+        if field == "skills" and surface.bundled.skills_field_overrides_default:
+            # A list (or `[]`, which disables skill loading outright) is
+            # Devin's own override shape, not a parse failure. An
+            # independent-entries surface (Cursor) skips an unresolvable
+            # entry and loads the rest, mirroring `_add_bundled_skills`, so
+            # only a non-independent surface treats one bad entry as
+            # invalidating the whole declaration.
+            entries = declared_path if isinstance(declared_path, list) else [declared_path]
+            if (
+                entries
+                and not surface.bundled.skills_field_entries_independent
+                and not all(_resolves_to_dir(entry) for entry in entries)
+            ):
+                graph.record_gap(
+                    f"could not parse {plugin_manifest_path}: "
+                    f"{field} must name an available directory"
+                )
+            continue
+        if not _resolves_to_dir(declared_path):
             graph.record_gap(
                 f"could not parse {plugin_manifest_path}: {field} must name an available directory"
             )
 
     refs: list[ComponentRef] = []
-    manifest_refs = _parse_manifest_refs(
-        plugin_data,
-        plugin_json_path=plugin_manifest_path,
-        plugin_root=plugin_root,
-        warnings=graph.warnings,
-    )
-    refs.extend(manifest_refs)
-    # The one deliberate crossing of the placement/content boundary (ADR-0053):
-    # the bundled MCP filename(s) are placement data (`surface.bundled.mcp_filenames`)
-    # threaded into a leaf parser.
-    refs.extend(
-        _parse_default_mcp(
-            plugin_root,
-            manifest_refs,
-            warnings=graph.warnings,
-            mcp_filenames=surface.bundled.mcp_filenames,
-            eval_root=eval_root,
-            spec=spec,
+    if surface == CODEX_SURFACE:
+        try:
+            refs.extend(codex_apps.app_refs(plugin_root, plugin_data))
+        except (OSError, ValueError) as exc:
+            graph.record_gap(f"could not parse app references in {plugin_manifest_path}: {exc}")
+    if surface.bundled.mcp_servers_field_selects_sources:
+        # Devin's own MCP source rules replace the additive Claude Code walk;
+        # the rest of the manifest (dependencies) is read as before.
+        refs.extend(
+            _parse_manifest_refs(
+                {key: value for key, value in plugin_data.items() if key != "mcpServers"},
+                plugin_json_path=plugin_manifest_path,
+                plugin_root=plugin_root,
+                warnings=graph.warnings,
+            )
         )
-    )
+        refs.extend(
+            devin_config.plugin_mcp_refs(
+                plugin_data,
+                plugin_root=plugin_root,
+                manifest_path=plugin_manifest_path,
+                conventional=surface.bundled.mcp_filenames,
+                record_gap=graph.record_gap,
+                usable=lambda path: not _is_ignored_under(path, eval_root, spec),
+            )
+        )
+        refs.extend(
+            devin_config.plugin_required_refs(
+                plugin_data, manifest_path=plugin_manifest_path, record_gap=graph.record_gap
+            )
+        )
+    else:
+        manifest_refs = _parse_manifest_refs(
+            plugin_data,
+            plugin_json_path=plugin_manifest_path,
+            plugin_root=plugin_root,
+            warnings=graph.warnings,
+        )
+        refs.extend(manifest_refs)
+        # The one deliberate crossing of the placement/content boundary
+        # (ADR-0053): the bundled MCP filename(s) are placement data
+        # (`surface.bundled.mcp_filenames`) threaded into a leaf parser.
+        refs.extend(
+            _parse_default_mcp(
+                plugin_root,
+                manifest_refs,
+                warnings=graph.warnings,
+                mcp_filenames=surface.bundled.mcp_filenames,
+                eval_root=eval_root,
+                spec=spec,
+            )
+        )
     refs.extend(
         _parse_bundled_hooks(
             plugin_root,
             plugin_data,
-            plugin_name,
             warnings=graph.warnings,
             plugin_json_path=plugin_manifest_path,
             hooks_filename=surface.bundled.hooks_filename,
+            inline_hooks_use_file_envelope=surface.bundled.inline_hooks_use_file_envelope,
         )
     )
-    refs.extend(
-        _parse_bundled_command_agents(
-            plugin_root,
-            plugin_data,
-            plugin_name,
-            warnings=graph.warnings,
-            commands_dir=surface.bundled.commands_dir,
-            agents_dir=surface.bundled.agents_dir,
-        )
+    command_agent_refs = _parse_bundled_command_agents(
+        plugin_root,
+        plugin_data,
+        plugin_name,
+        warnings=graph.warnings,
+        commands_dir=surface.bundled.commands_dir,
+        agents_dir=surface.bundled.agents_dir,
+        agent_directory_filenames=surface.bundled.agent_directory_filenames,
     )
+    if not surface.bundled.agents_declare_components:
+        command_agent_refs = [
+            ref for ref in command_agent_refs if _component_type(ref) in {"agent", "command"}
+        ]
+    refs.extend(command_agent_refs)
     refs = [r for r in refs if _component_type(r) != "skill"]
     # Stamp plugin-container context (declared_by.kind=plugin + a
     # plugin-prefixed component_path) onto each bundled ref. This is placement
@@ -2185,11 +2319,14 @@ descend_into_plugin = _descend_into_plugin
 add_skill_node = _add_skill_node
 ignore_context = _ignore_context
 is_ignored_under = _is_ignored_under
+matches_nested_skill_dir = _matches_nested_skill_dir
 component_type_of = _component_type
+add_component_refs = _add_component_refs
 safe_parse = _safe_parse
 same_path = _same_path
 resolve_plugin_format = _resolve_plugin_format
 plugin_manifest_path = _plugin_manifest_path
+plugin_root_for_manifest = _plugin_root_for_manifest
 
 
 # --- Codex composition (plan 043, ADR-0055/0057) ---------------------------
@@ -2266,6 +2403,33 @@ def _add_codex_declared_config_surfaces(
             _seed_codex_config_role(graph, target, config_path, role, normalize)
 
 
+def _add_codex_config_hooks(
+    graph: Graph,
+    target: Node,
+    config_path: Path,
+    config,
+    normalize: SourceNormalizer,
+    *,
+    scope: str,
+) -> None:
+    """Compose the `[hooks]` table of one already-loaded Codex config.
+
+    Declared mode passes project scope. An installed layer passes its own
+    scope. A non-dict `hooks` value is left intact so strict parsing records
+    a gap instead of treating the table as empty.
+    """
+    if not config.hooks:
+        return
+    try:
+        hook_refs = hooks_json.parse_settings_hooks(
+            config_path, config.hooks, scope=scope, strict=True
+        )
+    except ValueError as exc:
+        graph.record_gap(f"could not parse {config_path} hooks: {exc}")
+        return
+    _add_component_refs(graph, target, hook_refs, normalize)
+
+
 def _add_codex_declared_config_hooks(
     graph: Graph,
     target: Node,
@@ -2281,21 +2445,7 @@ def _add_codex_declared_config_hooks(
     way — never a `hooks.json` — had them silently absent from the declared
     graph.
     """
-    if not config.hooks:
-        return
-    try:
-        hook_refs = hooks_json.parse_settings_hooks(
-            config_path, config.hooks, scope="project", strict=True
-        )
-    except ValueError as exc:
-        graph.record_gap(f"could not parse {config_path} hooks: {exc}")
-        return
-    for ref in hook_refs:
-        component_type = _component_type(ref)
-        if not isinstance(component_type, str):
-            continue
-        node = Node(key=occurrence_key(ref, normalize), kind=component_type, ref=ref)
-        _add_child(graph, target, node)
+    _add_codex_config_hooks(graph, target, config_path, config, normalize, scope="project")
 
 
 def _add_codex_declared_hooks(
@@ -2326,12 +2476,7 @@ def _add_codex_declared_hooks(
             lambda path: hooks_json.parse_standalone_hooks(path, scope="project", strict=True),
             hooks_path,
         )
-        for ref in refs:
-            component_type = _component_type(ref)
-            if not isinstance(component_type, str):
-                continue
-            node = Node(key=occurrence_key(ref, normalize), kind=component_type, ref=ref)
-            _add_child(graph, target, node)
+        _add_component_refs(graph, target, refs, normalize)
 
 
 def build_codex_declared_graph(
@@ -2420,6 +2565,19 @@ def _codex_system_skill_roots(config_root: Path) -> list[Path]:
         if entry.is_dir() and (entry / _CODEX_SYSTEM_SKILLS_MARKER).exists():
             roots.append(entry.resolve())
     return roots
+
+
+def codex_system_skill_names(config_root: Path) -> tuple[str, ...]:
+    """The skills Codex ships in its marker-bearing root (ADR-0076): the same
+    content `_prune_codex_system_skills` keeps out of the composition."""
+    names = {
+        ref.name
+        for root in _codex_system_skill_roots(config_root)
+        for manifest in sorted(root.rglob("SKILL.md"))
+        for ref in claude_skill.parse(manifest)
+        if ref.name
+    }
+    return tuple(sorted(names))
 
 
 def _seed_codex_shared_agent_skills(
@@ -2637,8 +2795,6 @@ def _seed_codex_mcp_servers(
     config_root: Path,
     project_root: Path | None,
     normalize: SourceNormalizer,
-    *,
-    warnings: list[str] | None = None,
 ) -> None:
     """Codex's MCP servers, from `config.toml` rather than JSON settings layers.
 
@@ -2879,21 +3035,7 @@ def _seed_codex_hooks_from_layer(
     except Exception as exc:  # noqa: BLE001 - recorded, never fatal
         graph.record_gap(f"could not parse {config_path}: {exc}")
         return
-    if not config.hooks:
-        return
-    try:
-        hook_refs = hooks_json.parse_settings_hooks(
-            config_path, config.hooks, scope=scope, strict=True
-        )
-    except ValueError as exc:
-        graph.record_gap(f"could not parse {config_path} hooks: {exc}")
-        return
-    for ref in hook_refs:
-        component_type = _component_type(ref)
-        if not isinstance(component_type, str):
-            continue
-        node = Node(key=occurrence_key(ref, normalize), kind=component_type, ref=ref)
-        _add_child(graph, target, node)
+    _add_codex_config_hooks(graph, target, config_path, config, normalize, scope=scope)
 
 
 def _seed_codex_standalone_hooks_file(
@@ -2901,16 +3043,16 @@ def _seed_codex_standalone_hooks_file(
 ) -> None:
     if not hooks_path.is_file():
         return
-    for ref in _safe_parse(
+    _add_component_refs(
         graph,
-        lambda path: hooks_json.parse_standalone_hooks(path, scope=scope, strict=True),
-        hooks_path,
-    ):
-        component_type = _component_type(ref)
-        if not isinstance(component_type, str):
-            continue
-        node = Node(key=occurrence_key(ref, normalize), kind=component_type, ref=ref)
-        _add_child(graph, target, node)
+        target,
+        _safe_parse(
+            graph,
+            lambda path: hooks_json.parse_standalone_hooks(path, scope=scope, strict=True),
+            hooks_path,
+        ),
+        normalize,
+    )
 
 
 def _seed_codex_standalone_hooks(
@@ -2971,8 +3113,6 @@ def _seed_cache_plugins(
     config_root: Path,
     project_root: Path | None,
     normalize: SourceNormalizer,
-    *,
-    warnings: list[str] | None = None,
 ) -> None:
     """Codex's installed plugins, walking the **cache** as the traversal root.
 
@@ -3051,7 +3191,6 @@ def _seed_cache_plugins(
                         version_dir,
                         name=name,
                         marketplace=marketplace,
-                        version=version_dir.name,
                         plugins=plugins,
                         marketplaces=marketplaces,
                         normalize=normalize,
@@ -3060,15 +3199,36 @@ def _seed_cache_plugins(
 
     # An enable-map entry naming a plugin with nothing on disk is not a node —
     # there is no artifact to inventory — but it is a real discrepancy.
-    for (marketplace, name), entry in sorted(
-        plugins.items(), key=lambda kv: (kv[0][0] or "", kv[0][1])
-    ):
+    for marketplace, name in sorted(plugins, key=lambda key: (key[0] or "", key[1])):
         if (marketplace, name) not in seen:
             key = f"{name}@{marketplace}" if marketplace else name
             graph.record_gap(f"plugin {key} is configured but missing from plugins/cache")
-        _ = entry
 
+    _bind_codex_app_namespaces(graph, config_root)
     _record_codex_rules_coverage(graph, config_root)
+
+
+def _bind_codex_app_namespaces(graph: Graph, config_root: Path) -> None:
+    apps = [
+        node
+        for node in graph.nodes.values()
+        if node.ref is not None and node.ref.extra.get("transport") == "codex-app"
+    ]
+    if not apps:
+        return
+    try:
+        namespaces = codex_apps.app_namespaces(config_root)
+    except (OSError, ValueError) as exc:
+        graph.record_gap(f"could not read app namespaces: {exc}")
+        namespaces = {}
+    for node in apps:
+        assert node.ref is not None
+        bound = sorted(namespaces.get(node.ref.extra["codex_app_id"], []))
+        graph.nodes[node.key] = replace(
+            node, ref=replace(node.ref, extra={**node.ref.extra, "codex_app_namespaces": bound})
+        )
+        if not bound and node.ref.extra.get("enabled") is not False:
+            graph.record_gap(f"missing app namespace for {node.ref.name}")
 
 
 # Codex names a locally-sourced bundle's cache directory `local` instead of a
@@ -3160,7 +3320,6 @@ def _realize_codex_plugin(
     *,
     name: str,
     marketplace: str,
-    version: str,
     plugins: dict,
     marketplaces: dict,
     normalize: SourceNormalizer,
@@ -3168,7 +3327,16 @@ def _realize_codex_plugin(
 ) -> None:
     registered = marketplaces.get(marketplace)
     declared_by_manifest = (discovered_marketplaces or {}).get(marketplace)
-    known_marketplace = registered is not None or declared_by_manifest is not None
+    try:
+        remote_id = codex_apps.remote_install_id(version_dir.parent)
+    except (OSError, ValueError) as exc:
+        graph.record_gap(
+            f"could not read remote plugin installation in {version_dir.parent}: {exc}"
+        )
+        remote_id = None
+    known_marketplace = (
+        registered is not None or declared_by_manifest is not None or remote_id is not None
+    )
     orphaned = False
 
     entry = plugins.get((marketplace, name))
@@ -3219,6 +3387,8 @@ def _realize_codex_plugin(
     # convention the rest of the `openaca:*` optional properties follow.
     if orphaned:
         extra["installed"] = False
+    if remote_id is not None:
+        extra["remote_plugin_id"] = remote_id
     if registered is not None:
         extra["marketplace"] = marketplace
         if registered.last_revision:
@@ -3226,10 +3396,9 @@ def _realize_codex_plugin(
         if registered.source:
             extra["marketplace_source"] = registered.source
         component_identity = f"plugin/{marketplace}/{name}"
-    elif declared_by_manifest is not None:
-        # Declared by its own manifest but not by config. Identity is granted —
-        # the manifest names the marketplace — but no `last_revision` or
-        # `source` is available, because those are registry bookkeeping
+    elif declared_by_manifest is not None or remote_id is not None:
+        # Native manifest or installation evidence supplies the marketplace.
+        # No `last_revision` or `source` is available; those are registry bookkeeping
         # `[marketplaces.*]` carries and a manifest does not.
         extra["marketplace"] = marketplace
         component_identity = f"plugin/{marketplace}/{name}"
@@ -3302,8 +3471,8 @@ def _record_codex_rules_coverage(graph: Graph, config_root: Path) -> None:
 
     The approval DSL declares no components, so it produces no ref and would
     otherwise be invisible to coverage. Appending to the graph's warnings is
-    enough for all three commands, because `scan endpoint`, `bom endpoint`, and
-    `remote sync endpoint` already fold that list into `evidence_gaps`.
+    enough for both commands, because `scan endpoint` and `bom endpoint`
+    already fold that list into `evidence_gaps`.
     """
     rules_dir = config_root / "rules"
     if not rules_dir.is_dir():
@@ -3376,10 +3545,8 @@ def build_codex_installed_graph(
     _seed_codex_subagents(graph, root, config_root, normalize, project_root)
     _seed_codex_shared_agent_skills(graph, root, shared_root, normalize)
     _record_codex_admin_skills_gap(graph)
-    _seed_cache_plugins(graph, root, config_root, project_root, normalize, warnings=graph.warnings)
-    _seed_codex_mcp_servers(
-        graph, root, config_root, project_root, normalize, warnings=graph.warnings
-    )
+    _seed_cache_plugins(graph, root, config_root, project_root, normalize)
+    _seed_codex_mcp_servers(graph, root, config_root, project_root, normalize)
     _seed_codex_hooks(graph, root, config_root, project_root, normalize)
     _seed_codex_standalone_hooks(graph, root, config_root, project_root, normalize)
     _prune_codex_system_skills(graph, config_root)

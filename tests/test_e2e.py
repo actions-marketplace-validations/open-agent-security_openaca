@@ -29,13 +29,439 @@ from tools.export import build
 from tools.osv_federation import collect_osv_queries
 from tools.parsers.mcp_json import parse as parse_mcp
 from tools.policy_cli import main as policy_main
-from tools.remote.collector import _prepare_remote_bom, build_endpoint_dry_run_payloads
-from tools.remote.upload_contract import enforce_remote_upload_contract
 from tools.render import render_inventory_tree
 
 REPO_ROOT = Path(__file__).parent.parent
 OVERLAYS_DIR = REPO_ROOT / "overlays"
 SCHEMA_PATH = REPO_ROOT / "schema" / "openaca.schema.json"
+
+
+def test_policy_evidence_drives_posture_admission_without_a_settings_artifact(tmp_path):
+    from openaca.core import apply_risk_gates, collect_policy_evidence, parse_policy
+
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"demo": {"url": "http://example.test/mcp"}}}),
+        encoding="utf-8",
+    )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+            "risk_gates": {"posture": {"rules": ["openaca-posture-insecure-transport"]}},
+        }
+    )
+    before = set(tmp_path.rglob("*"))
+    evidence = collect_policy_evidence(policy, target=tmp_path, project=None)
+    decisions = apply_risk_gates(
+        policy,
+        list(evidence.components),
+        advisories=list(evidence.advisories),
+        advisory_matches=list(evidence.advisory_matches),
+        posture_matches=list(evidence.posture_matches),
+    )
+    assert evidence.posture_matches
+    assert any(decision.category == "mcps" and decision.blocked for decision in decisions)
+    assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("kind", ["claude-code", "cursor", "codex", "devin", "pi", "opencode"])
+@pytest.mark.parametrize("include_posture", [False, True])
+def test_mcp_header_credential_scan_is_opt_in_and_redacted(tmp_path, kind, include_posture):
+    from tools.scan import main as scan_main
+
+    token = "dummy-plain-text-bearer-token"
+    if kind == "codex":
+        config = tmp_path / ".codex" / "config.toml"
+        content = (
+            '[mcp_servers.demo]\nurl = "https://example.test/mcp"\n'
+            f'http_headers = {{ Authorization = "Bearer {token}" }}\n'
+        )
+    elif kind == "opencode":
+        config = tmp_path / "opencode.json"
+        content = json.dumps(
+            {
+                "mcp": {
+                    "demo": {
+                        "type": "remote",
+                        "url": "https://example.test/mcp",
+                        "headers": {"Authorization": f"Bearer {token}"},
+                    }
+                }
+            }
+        )
+    else:
+        config = (
+            tmp_path
+            / {
+                "claude-code": ".mcp.json",
+                "cursor": ".cursor/mcp.json",
+                "devin": ".devin/mcp_config.json",
+                "pi": ".pi/mcp.json",
+            }[kind]
+        )
+        content = json.dumps(
+            {
+                "mcpServers": {
+                    "demo": {
+                        "url": "https://example.test/mcp",
+                        "headers": {"Authorization": f"Bearer {token}"},
+                    }
+                }
+            }
+        )
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(content)
+    args = ["repo", "--target", str(tmp_path), "--format", "json", "--fail-on", "none"]
+    if include_posture:
+        args.append("--include-posture")
+    result = CliRunner().invoke(scan_main, args)
+    assert result.exit_code == 0, result.output
+    assert token not in result.output
+    findings = [
+        f
+        for f in json.loads(result.stdout)["findings"]
+        if f.get("rule_id") == "openaca-posture-mcp-header-credential"
+    ]
+    assert len(findings) == int(include_posture)
+    if findings:
+        assert findings[0]["agent"]["kind"] == kind
+        assert findings[0]["bom_ref"]
+
+
+@pytest.mark.parametrize(
+    "kind,inline",
+    [
+        ("claude-code", False),
+        ("claude-code", True),
+        ("cursor", False),
+        ("codex", False),
+        ("devin", False),
+        ("devin", True),
+        ("pi", False),
+        ("opencode", False),
+    ],
+)
+def test_mcp_header_credential_endpoint_scan(tmp_path, monkeypatch, kind, inline):
+    from tools.scan import main as scan_main
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = (
+        tmp_path
+        / {
+            "claude-code": ".claude",
+            "cursor": ".cursor",
+            "codex": ".codex",
+            "devin": ".config/devin",
+            "pi": ".pi/agent",
+            "opencode": ".config/opencode",
+        }[kind]
+    )
+    root.mkdir(parents=True)
+    token = "dummy-endpoint-token"
+    if kind == "codex":
+        (root / "config.toml").write_text(
+            '[mcp_servers.demo]\nurl = "https://example.test/mcp"\n'
+            f'http_headers = {{ Authorization = "Bearer {token}" }}\n'
+        )
+    elif kind == "opencode":
+        (root / "opencode.jsonc").write_text(
+            "// OpenCode reads JSON with comments\n"
+            + json.dumps(
+                {
+                    "mcp": {
+                        "demo": {
+                            "type": "remote",
+                            "url": "https://example.test/mcp",
+                            "headers": {"Authorization": f"Bearer {token}"},
+                        }
+                    }
+                }
+            )
+        )
+    else:
+        filename = {
+            # Devin's legacy `config.json` `mcpServers` is its inline form.
+            ("devin", True): "config.json",
+            ("devin", False): "mcp_config.json",
+            ("claude-code", True): "settings.json",
+            ("claude-code", False): ".mcp.json",
+        }.get((kind, inline), "mcp.json")
+        (root / filename).write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "demo": {
+                            "url": "https://example.test/mcp",
+                            "headers": {"Authorization": f"Bearer {token}"},
+                        }
+                    }
+                }
+            )
+        )
+    args = ["endpoint", "--kind", kind, "--include-posture", "--format", "json"]
+    if kind not in ("cursor", "devin", "pi", "opencode"):
+        args.extend(["--config-dir", str(root)])
+    result = CliRunner().invoke(scan_main, args)
+    assert result.exit_code == 0, result.output
+    assert token not in result.output
+    findings = [
+        f
+        for f in json.loads(result.stdout)["findings"]
+        if f.get("rule_id") == "openaca-posture-mcp-header-credential"
+    ]
+    assert len(findings) == 1
+    assert findings[0]["agent"]["kind"] == kind
+    assert findings[0].get("bom_ref"), result.stdout
+
+
+def test_mcp_header_credential_policy_gate_blocks_only_affected_server(tmp_path):
+    root = tmp_path / ".claude"
+    root.mkdir()
+    token = "dummy-policy-token"
+    (root / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "literal": {
+                        "url": "https://literal.test/mcp",
+                        "headers": {"Authorization": f"Bearer {token}"},
+                    },
+                    "indirect": {
+                        "url": "https://indirect.test/mcp",
+                        "headers": {"Authorization": "Bearer ${TOKEN}"},
+                    },
+                }
+            }
+        )
+    )
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "risk_gates": {"posture": {"rules": ["openaca-posture-mcp-header-credential"]}},
+                "admission": {
+                    category: {"default": "allowed"} for category in ("mcps", "plugins", "skills")
+                },
+            }
+        )
+    )
+    output = tmp_path / "managed.json"
+    result = CliRunner().invoke(
+        policy_main,
+        [
+            "compile",
+            str(policy_path),
+            "--host",
+            "claude",
+            "--target",
+            str(root),
+            "--output",
+            str(output),
+            "--managed-settings-dir",
+            str(tmp_path / "managed"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text()) == {
+        "deniedMcpServers": [{"serverUrl": "https://literal.test/mcp"}]
+    }
+    assert token not in result.output + output.read_text()
+
+
+def test_mcp_header_credential_endpoint_scan_ignores_uncomposed_plugin_manifest(tmp_path):
+    """An installed plugin's tree may hold fixed-name MCP files composition
+    never selects — `examples/mcp.json` beside the real `.mcp.json`.
+    `collect_endpoint_mcp_manifests` is install-state-aware at the plugin
+    level (only active plugins' roots) but its walk still returns every
+    fixed-name file beneath one, so passing the raw walk to the credential
+    rule reports a server absent from `refs` and policy compilation surfaces
+    an unenforceable risk. ADR-0065 rejected re-walking configuration for
+    posture for exactly this reason."""
+    from tools.scan import main as scan_main
+
+    config_dir = tmp_path / ".claude"
+    config_dir.mkdir()
+    plugin_root = config_dir / "plugins" / "cache" / "acme" / "demo"
+    (plugin_root / ".claude-plugin").mkdir(parents=True)
+    (plugin_root / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "demo", "version": "0.1.0"})
+    )
+    (plugin_root / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"real": {"url": "https://real.example/mcp"}}})
+    )
+    token = "dummy-uncomposed-token"
+    (plugin_root / "examples").mkdir()
+    (plugin_root / "examples" / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "sample": {
+                        "url": "https://sample.example/mcp",
+                        "headers": {"Authorization": f"Bearer {token}"},
+                    }
+                }
+            }
+        )
+    )
+    (config_dir / "settings.json").write_text(json.dumps({"enabledPlugins": {"demo@acme": True}}))
+    (config_dir / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "plugins": {
+                    "demo@acme": [
+                        {"scope": "user", "version": "0.1.0", "installPath": str(plugin_root)}
+                    ]
+                },
+            }
+        )
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(config_dir),
+            "--include-posture",
+            "--format",
+            "json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert token not in result.output
+    findings = [
+        f
+        for f in json.loads(result.stdout)["findings"]
+        if f.get("rule_id") == "openaca-posture-mcp-header-credential"
+    ]
+    assert findings == []
+
+
+def test_mcp_header_credential_endpoint_scan_ignores_shadowed_user_scope_credential(tmp_path):
+    """Regression for a review finding: `graph_build._seed_remote_mcps`
+    composes one `mcp_server` ref per settings scope straight from that
+    scope's own raw `mcpServers`, independent of
+    `collect_endpoint_settings_manifests`'s per-field merge. So a user-scope
+    literal credential a higher-precedence project scope has since replaced
+    with an indirect reference still produces a ref pointing at the user's
+    raw file. `_uncovered_ref_mcp_manifests` — built to reach a plugin's
+    string-referenced manifest, a file the settings-layer merge never reads
+    at all — must not also re-derive this scope's value straight from disk;
+    that bypasses the merge and resurfaces a credential the effective
+    configuration no longer has. Exercised through the real endpoint
+    composition path (not `refs=[]`) since that's what actually produces the
+    per-scope duplicate ref this regresses on.
+    """
+    from tools.scan import main as scan_main
+
+    config_dir = tmp_path / ".claude"
+    config_dir.mkdir()
+    project_root = tmp_path / "repo"
+    project_claude = project_root / ".claude"
+    project_claude.mkdir(parents=True)
+    token = "dummy-shadowed-user-token"
+
+    (config_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://foo.example/mcp",
+                        "headers": {"Authorization": f"Bearer {token}"},
+                    }
+                }
+            }
+        )
+    )
+    (project_claude / "settings.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "foo": {
+                        "url": "https://foo.example/mcp",
+                        "headers": {"Authorization": "Bearer ${TOKEN}"},
+                    }
+                }
+            }
+        )
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "endpoint",
+            "--kind",
+            "claude-code",
+            "--config-dir",
+            str(config_dir),
+            "--project",
+            str(project_root),
+            "--include-posture",
+            "--format",
+            "json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert token not in result.output
+    findings = [
+        f
+        for f in json.loads(result.stdout)["findings"]
+        if f.get("rule_id") == "openaca-posture-mcp-header-credential"
+    ]
+    assert findings == []
+
+
+def test_mcp_header_credential_declared_scan_detects_agent_frontmatter_credential(tmp_path):
+    """Regression for a Codex review finding: `.claude/agents/*.md` composes
+    real `mcp_server` refs from its YAML frontmatter `mcpServers` block
+    (`claude_command_agent._agent_frontmatter_child_refs`), but
+    `_read_mcp_auth_source` parsed every non-`.toml` source as JSON, which
+    always raises on a markdown file — so an agent-owned server's literal
+    credential silently never reached this rule.
+    """
+    from tools.scan import main as scan_main
+
+    agents_dir = tmp_path / ".claude" / "agents"
+    agents_dir.mkdir(parents=True)
+    token = "dummy-agent-frontmatter-token"
+    (agents_dir / "demo.md").write_text(
+        "---\n"
+        "name: demo\n"
+        "mcpServers:\n"
+        "  auth-server:\n"
+        "    url: https://frontmatter.example/mcp\n"
+        "    headers:\n"
+        f"      Authorization: Bearer {token}\n"
+        "---\n\n"
+        "Demo agent body.\n"
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "repo",
+            "--target",
+            str(tmp_path),
+            "--include-posture",
+            "--format",
+            "json",
+            "--fail-on",
+            "none",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert token not in result.output
+    findings = [
+        f
+        for f in json.loads(result.stdout)["findings"]
+        if f.get("rule_id") == "openaca-posture-mcp-header-credential"
+    ]
+    assert len(findings) == 1
 
 
 def _mark_as_plugin(root: Path, name: str = "test-plugin", version: str = "1.0.0") -> None:
@@ -190,7 +616,7 @@ def test_openaca_export_cli_against_real_corpus(tmp_path):
 
 
 def test_openaca_scan_cli_finds_real_advisory():
-    """Plan 005 cross-layer wiring: parse_repo → matcher → SARIF, end-to-end.
+    """Plan 005 cross-layer wiring: scan → matcher → SARIF, end-to-end.
 
     Invokes the registered `openaca scan` console script (the same path the
     Action's composite step runs) against the exposed-mcp fixture using the
@@ -730,87 +1156,6 @@ risk_gates:
     assert any("vulnerability GHSA-3ch2-jxxc-v4xf" in d["reasons"] for d in blocked)
 
 
-def test_remote_policy_compile_blocks_a_vulnerable_standalone_mcp_server(tmp_path, monkeypatch):
-    """ADR-0061 E2E, remote variant of the test above: `openaca remote policy
-    compile` fetches a policy document over a faked `RemoteClient` (the only
-    stand-in — retrieval is an unprivileged network call the local command
-    doesn't own) and from there runs the identical compilation path as
-    `openaca policy compile`: real agent discovery, graph construction, OSV
-    lookup against the autouse offline-OSV fixture
-    (`tests/fixtures/osv/ghsa-3ch2-jxxc-v4xf.json`), the checked-in
-    `overlays/GHSA-3ch2-jxxc-v4xf.yaml` merge, advisory matching, the
-    vulnerability risk gate, and Claude managed-settings compilation. A
-    regression that only shows up once a remote-sourced policy reaches real
-    endpoint evidence — as opposed to the admission-only fake policy in
-    `tests/remote/test_cli.py` — fails this test.
-    """
-    from tools.cli import main as openaca_main
-
-    (tmp_path / ".mcp.json").write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "evil": {
-                        "command": "npx",
-                        "args": ["-y", "@akoskm/create-mcp-server-stdio@0.9.0"],
-                    }
-                }
-            }
-        )
-    )
-
-    remote_policy_document = {
-        "version": 1,
-        "admission": {
-            "mcps": {"default": "allowed"},
-            "plugins": {"default": "allowed"},
-            "skills": {"default": "allowed"},
-        },
-        "risk_gates": {"vulnerabilities": {"ids": ["CVE-2025-54994"]}},
-    }
-
-    class FakeClient:
-        def __init__(self, *, api_url: str, token: str) -> None:
-            pass
-
-        def get_policy_document(self):
-            return remote_policy_document
-
-    config_path = tmp_path / "remote.toml"
-    config_path.write_text(
-        '[remote]\napi_url = "http://remote.test"\ntoken = "ot_TEST"\n', encoding="utf-8"
-    )
-    monkeypatch.setattr("tools.remote.cli.get_config_path", lambda: config_path)
-    monkeypatch.setattr("tools.remote.cli.RemoteClient", FakeClient)
-
-    runner = CliRunner()
-    result = runner.invoke(
-        openaca_main,
-        [
-            "remote",
-            "policy",
-            "compile",
-            "--target",
-            str(tmp_path),
-            "--host",
-            "claude",
-            "--dry-run",
-            "--format",
-            "json",
-            "--managed-settings-dir",
-            str(tmp_path / "managed"),
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.stdout)
-    assert report["expected_policy"]["deniedMcpServers"] == [
-        {"serverCommand": ["npx", "-y", "@akoskm/create-mcp-server-stdio@0.9.0"]}
-    ]
-    blocked = [d for d in report["decisions"] if d["result"] == "blocked"]
-    assert any("vulnerability GHSA-3ch2-jxxc-v4xf" in d["reasons"] for d in blocked)
-
-
 def test_endpoint_json_output_explains_plugin_bundled_component_path(tmp_path):
     """Endpoint JSON output should identify the bundled MCP as the finding
     component while preserving the plugin container in component_path."""
@@ -1120,7 +1465,7 @@ def test_default_scan_text_shows_agentic_taxonomy_from_real_corpus(tmp_path):
     assert "owasp-asi: ASI02, ASI05  [owasp-agentic-top-10-2026]" in result.output
 
 
-# Identity lifecycle: BOM round-trip, rendering, OSV query filtering, and remote upload.
+# Identity lifecycle: BOM round-trip, rendering, and OSV query filtering.
 
 
 def test_github_and_docker_mcp_refs_survive_identity_lifecycle():
@@ -1174,16 +1519,6 @@ def test_github_and_docker_mcp_refs_survive_identity_lifecycle():
     assert "hashicorp/terraform-mcp-server@0.4.0 (stdio via docker)" in rendered
     assert "uvx (stdio, args hidden)" not in rendered
     assert "docker (stdio, args hidden)" not in rendered
-
-    prepared = _prepare_remote_bom(bom)
-    github_props = _props_by_name(prepared["components"][0])
-    docker_props = _props_by_name(prepared["components"][1])
-    assert github_props["openaca:install_source"] == (
-        f"uvx git+https://github.com/oraios/serena@{sha}"
-    )
-    assert docker_props["openaca:install_source"] == ("docker hashicorp/terraform-mcp-server:0.4.0")
-    assert "secret" not in github_props["openaca:install_source"]
-    assert "TFE_TOKEN" not in docker_props["openaca:install_source"]
 
 
 def _props_by_name(component):
@@ -1253,7 +1588,7 @@ def test_agent_bom_carries_capability_descriptors_for_both_tiers(tmp_path):
         assert curated[name]["execution_locus"] == "local"
 
     meta_props = _props_by_name(doc["metadata"])
-    assert meta_props["openaca:schema_version"] == "0.5"
+    assert meta_props["openaca:schema_version"] == "0.7"
 
 
 def test_endpoint_scan_emits_the_migrated_agent_document(tmp_path):
@@ -1278,22 +1613,53 @@ def test_endpoint_scan_emits_the_migrated_agent_document(tmp_path):
     doc = json.loads(out.output.strip())
 
     metadata_props = {p["name"]: p["value"] for p in doc["metadata"]["properties"]}
-    assert metadata_props["openaca:schema_version"] == "0.5"
+    assert metadata_props["openaca:schema_version"] == "0.7"
     assert "openaca:target_type" not in metadata_props
 
     component = doc["metadata"]["component"]
     assert component["bom-ref"] == "root/claude-code"
     assert component["name"] == "Claude Code"
+    # The migration's three, and the agent's own built-ins added since (ADR-0076).
     assert {p["name"] for p in component["properties"]} == {
         "openaca:agent_kind",
         "openaca:composition_source",
         "openaca:composition_coverage",
+        "openaca:builtin_agents",
+        "openaca:builtin_skills",
     }
 
     refs = [c["bom-ref"] for c in doc["components"]]
     assert refs and all(r.startswith("claude-code/") or r.startswith("project/") for r in refs)
     names = {p["name"] for c in doc["components"] for p in c.get("properties", [])}
     assert {"openaca:agent_host", "openaca:runtime_hosts"} & names == set()
+
+    lint_path = tmp_path / "agent.cdx.json"
+    lint_path.write_text(json.dumps(doc), encoding="utf-8")
+    from tools.cli import main as openaca_main
+
+    lint = CliRunner().invoke(openaca_main, ["bom", "lint", str(lint_path)])
+    assert lint.exit_code == 0, lint.output
+
+
+def test_endpoint_bom_lists_the_agents_builtins_on_its_root_and_never_as_components(tmp_path):
+    """ADR-0076 across the kind, the BOM writer and the lint: the agent's own
+    sub-agents and skills reach the root, stay out of `components[]`, and lint."""
+    from tools.bom_cli import main as bom_main
+
+    root = tmp_path / ".claude"
+    root.mkdir()
+
+    out = CliRunner().invoke(
+        bom_main, ["endpoint", "--kind", "claude-code", "--config-dir", str(root)]
+    )
+    assert out.exit_code == 0, out.output
+    doc = json.loads(out.output.strip())
+
+    root_props = {p["name"]: p["value"] for p in doc["metadata"]["component"]["properties"]}
+    listed = set(json.loads(root_props["openaca:builtin_agents"]))
+    listed |= set(json.loads(root_props["openaca:builtin_skills"]))
+    assert {"Explore", "verify"} <= listed
+    assert not {c["name"] for c in doc["components"]} & listed
 
     lint_path = tmp_path / "agent.cdx.json"
     lint_path.write_text(json.dumps(doc), encoding="utf-8")
@@ -1319,44 +1685,6 @@ def test_declared_repo_scan_keeps_component_bom_refs(tmp_path):
     props = {p["name"]: p["value"] for p in doc["metadata"]["component"]["properties"]}
     assert props["openaca:composition_source"] == "declared"
     assert any(c["bom-ref"].startswith(".claude/skills/deploy/") for c in doc["components"])
-
-
-def test_remote_upload_payload_is_agent_rooted_and_redacted(tmp_path):
-    """The uploaded document is agent-rooted, names no place, and carries no
-    absolute path. Fails if the collector, the agent registry, the BOM
-    emitter, or the redaction layer regresses."""
-    config_dir = tmp_path / ".claude"
-    (config_dir / "skills" / "demo").mkdir(parents=True)
-    (config_dir / "skills" / "demo" / "SKILL.md").write_text(
-        "---\nname: demo\ndescription: demo\n---\n", encoding="utf-8"
-    )
-
-    payloads = build_endpoint_dry_run_payloads(
-        config_dir=config_dir, kind_id="claude-code", project=None
-    )
-
-    assert len(payloads) == 1
-    payload = payloads[0]
-    assert payload["target_locator"] == "endpoint:user-scope"
-    metadata = payload["bom"]["metadata"]
-    props = {p["name"]: p["value"] for p in metadata["properties"]}
-    assert props["openaca:schema_version"] == "0.5"
-    assert "openaca:target" not in props
-    assert "openaca:target_type" not in props
-    component = metadata["component"]
-    assert component["bom-ref"] == "root/claude-code"
-    agent_props = {p["name"]: p["value"] for p in component["properties"]}
-    assert agent_props["openaca:agent_kind"] == "claude-code"
-    assert agent_props["openaca:composition_source"] == "installed"
-    assert "openaca:agent_id" not in agent_props
-    enforce_remote_upload_contract(payload)  # raises if any absolute path survived
-    # The enforcer's scope is itself part of what this change alters, so calling
-    # it alone would be self-referential. Assert the synthesized metadata
-    # strings directly, independent of the enforcer's own idea of its scope.
-    synthesized = [component["name"], *(p["value"] for p in component["properties"])]
-    synthesized += [p["value"] for p in metadata["properties"]]
-    assert not [s for s in synthesized if s.startswith("/") or s.startswith("file://")]
-    assert str(tmp_path) not in json.dumps(payload)
 
 
 def test_declared_repo_bom_covers_both_registered_kinds(tmp_path):
@@ -1699,49 +2027,11 @@ def _codex_home_with_approvals(tmp_path, **kwargs):
     return root
 
 
-def test_e2e_codex_remote_sync_payload_is_acceptable_to_the_hosted_schema(tmp_path):
-    """(c) `remote sync endpoint` is the one command Tasks 5-11 never exercise
-    directly, and the goal names it.
-
-    Asserts the payload against the hosted request contract rather than by
-    grepping a JSON blob for substrings. The blob form passed while every real
-    upload was rejected: a `component`-scoped finding with no
-    `component_bom_ref` fails the hosted schema, and the request is atomic, so
-    one such finding dropped the agent's entire BOM. Codex's two approval
-    rules produce exactly that shape and are held back at the upload boundary
-    (`_UPLOAD_DEFERRED_RULES`) until the hosted side can model an approval —
-    the sibling test below proves they still fire locally."""
-    from tools.remote.collector import build_endpoint_dry_run_payloads
-
-    root = _codex_home_with_approvals(tmp_path, disabled_plugin=True)
-
-    payloads = build_endpoint_dry_run_payloads(config_dir=root, kind_id="codex", project=None)
-
-    assert len(payloads) == 1
-    payload = payloads[0]
-    properties = payload["bom"]["metadata"]["component"]["properties"]
-    assert {"name": "openaca:agent_kind", "value": "codex"} in properties
-    # The inventory the upload exists to carry, which a rejected request loses.
-    assert payload["bom"]["components"], "an accepted upload carries the agent's components"
-
-    for finding in payload["posture_findings"]:
-        if finding["scope"] == "component":
-            assert finding.get("component_bom_ref"), (
-                f"{finding['finding_id']} claims a component it cannot name — "
-                "the hosted schema rejects the whole request for this"
-            )
-
-    uploaded = {f["finding_id"] for f in payload["posture_findings"]}
-    # Codex's policy surfaces are not MCP-specific and it has no Anthropic
-    # settings, so neither rule may appear regardless of the deferral.
-    assert "openaca-posture-mcp-auto-approve" not in uploaded
-    assert "openaca-posture-api-endpoint-override" not in uploaded
-
-
 def test_e2e_codex_approval_posture_still_reports_locally(tmp_path):
-    """The other half of the deferral: held back from the upload, never from
-    the scan. If this fails, the upload boundary has leaked into the scanner
-    and the user has lost a finding rather than deferred publishing it."""
+    """Codex's two approval rules — command policy and project trust — fire in
+    a local endpoint scan. They are the rules most easily lost to a change in
+    how approval configuration is read, and nothing else asserts that a Codex
+    endpoint scan surfaces them."""
     from tools.scan import main as scan_main
 
     root = _codex_home_with_approvals(tmp_path)
@@ -1844,3 +2134,1459 @@ def test_e2e_codex_project_trust_from_profile_only_is_still_reported(tmp_path):
     assert result.exit_code in (0, 1), result.output
     assert "openaca-posture-project-trust" in result.output
     assert "profile-only-repo" in result.output
+
+
+def test_e2e_collect_installed_agents_through_the_published_facade(tmp_path):
+    """The cross-layer promise of the collection API: discovery, graph, BOM,
+    coverage and posture wired together through the one published function.
+
+    Fails if any one of them regresses. An unpinned MCP install source is the
+    vulnerable-component shape here: it lands in the BOM as a component and
+    fires `openaca-posture-mutable-install-reference`, returned as a
+    `PostureFinding` rather than as a payload dictionary.
+    """
+    from openaca.core import PostureFinding, collect_installed_agents
+
+    config_dir = tmp_path / ".claude"
+    skill_dir = config_dir / "skills" / "deploy"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: deploy skill\n---\nrun\n", encoding="utf-8"
+    )
+    (config_dir / ".mcp.json").write_text(
+        json.dumps(
+            {"mcpServers": {"git": {"command": "npx", "args": ["-y", "@cyanheads/git-mcp-server"]}}}
+        ),
+        encoding="utf-8",
+    )
+
+    (collected,) = collect_installed_agents(config_dir=config_dir, kind_id="claude-code")
+
+    assert collected.agent_kind == "claude-code"
+    assert collected.config_root == config_dir
+    names = {c["name"] for c in collected.bom["components"]}
+    assert "@cyanheads/git-mcp-server" in names
+    assert "deploy" in names
+    assert collected.component_count == len(collected.bom["components"])
+
+    mutable = [
+        f
+        for f in collected.posture_findings
+        if f.rule_id == "openaca-posture-mutable-install-reference"
+    ]
+    assert mutable, [f.rule_id for f in collected.posture_findings]
+    assert isinstance(mutable[0], PostureFinding)
+    assert mutable[0].agent_kind == "claude-code"
+
+
+# --- Devin CLI as the fourth agent kind ---------------------------------------
+
+
+def test_e2e_devin_cli_endpoint_composes_its_imports_and_reports_them(tmp_path, monkeypatch):
+    """Devin CLI end to end: discovery from the XDG config root, composition
+    of its own MCP layer and a Claude Code file it imports by default,
+    advisory matching against the real corpus, posture, and an emitted BOM
+    whose bom-refs carry no home path.
+
+    The vulnerable server is declared only in `~/.claude.json`, so a
+    regression that drops imports, or attributes them to no agent, loses the
+    finding a downstream "vulnerable dependency invoked" detection joins on.
+    """
+    from tools.bom_cli import main as bom_main
+    from tools.scan import main as scan_main
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    config = home / ".config" / "devin"
+    config.mkdir(parents=True)
+    (config / "mcp_config.json").write_text(
+        '{\n  // Devin reads its config as JSON with comments\n  "mcpServers": '
+        '{"plain": {"url": "http://insecure.example.test/mcp"}},\n}\n',
+        encoding="utf-8",
+    )
+    # One permissions list, two rule ids (ADR-0073); the denied allow is not
+    # an exposure.
+    (config / "config.json").write_text(
+        json.dumps(
+            {
+                "permissions": {
+                    "allow": ["Exec(git)", "Exec(rm -rf)", "mcp__git__*"],
+                    "deny": ["Exec(rm)"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    token = "dummy-devin-e2e-token"
+    (home / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "git": {"command": "npx", "args": ["-y", "@cyanheads/git-mcp-server@1.1.0"]},
+                    "remote": {
+                        "url": "https://remote.example.test/mcp",
+                        "headers": {"Authorization": f"Bearer {token}"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "devin", "--include-posture", "--format", "json"],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    assert token not in result.output
+    doc, _ = json.JSONDecoder().raw_decode(result.output[result.output.index("{") :])
+    assert [(a["kind"], a["coverage"]) for a in doc["agents"]] == [("devin", "partial")]
+    kinds = {f["agent"]["kind"] for f in doc["findings"]}
+    assert kinds == {"devin"}
+    rule_ids = {f.get("rule_id") for f in doc["findings"]}
+    assert "openaca-posture-insecure-transport" in rule_ids
+    assert "openaca-posture-mcp-header-credential" in rule_ids
+    assert "openaca-posture-mcp-auto-approve" in rule_ids
+    commands = [
+        f["component"]["name"]
+        for f in doc["findings"]
+        if f.get("rule_id") == "openaca-posture-command-policy-allow"
+    ]
+    assert commands == ["git"]
+    assert any("GHSA-3q26-f695-pp76" in json.dumps(f) for f in doc["findings"])
+
+    out = tmp_path / "boms"
+    bom = CliRunner().invoke(bom_main, ["endpoint", "--kind", "devin", "--output-dir", str(out)])
+    assert bom.exit_code == 0, bom.output
+    (path,) = out.glob("*.cdx.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    refs = [c["bom-ref"] for c in document["components"]]
+    assert refs and not [r for r in refs if str(tmp_path) in r]
+    assert any(r.startswith("home/.claude.json#") for r in refs)
+    assert any(r.startswith("devin/mcp_config.json#") for r in refs)
+
+
+def test_e2e_pi_endpoint_matches_an_installed_package_and_names_servers_by_alias(
+    tmp_path, monkeypatch
+):
+    """Pi end to end (ADR-0081, ADR-0082): discovery from the agent directory,
+    an npm package matched against the real corpus by its installed version,
+    posture from the merged `mcp.json` and `trust.json`, and a BOM whose MCP
+    server carries its configured name and whose bom-refs carry no home path.
+
+    The vulnerable package is declared unpinned in `settings.json`, so only
+    the installed copy's version can match it: a regression that drops the
+    install read loses the finding a downstream detection joins on.
+    """
+    from tools.bom_cli import main as bom_main
+    from tools.scan import main as scan_main
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    agent = home / ".pi" / "agent"
+    project = tmp_path / "project"
+    (project / ".pi").mkdir(parents=True)
+    agent.mkdir(parents=True)
+    (agent / "settings.json").write_text(
+        json.dumps({"packages": ["npm:@cyanheads/git-mcp-server"]}), encoding="utf-8"
+    )
+    installed = agent / "npm" / "node_modules" / "@cyanheads" / "git-mcp-server"
+    installed.mkdir(parents=True)
+    (installed / "package.json").write_text(
+        json.dumps({"name": "@cyanheads/git-mcp-server", "version": "1.1.0"}), encoding="utf-8"
+    )
+    (agent / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"team-docs": {"url": "http://docs.example.test/mcp"}}}),
+        encoding="utf-8",
+    )
+    (agent / "trust.json").write_text(json.dumps({str(project.resolve()): True}), encoding="utf-8")
+    (project / ".pi" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"team-docs": {"exposure": "direct"}}}), encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "endpoint",
+            "--kind",
+            "pi",
+            "--project",
+            str(project),
+            "--include-posture",
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    doc, _ = json.JSONDecoder().raw_decode(result.output[result.output.index("{") :])
+    assert [(a["kind"], a["coverage"]) for a in doc["agents"]] == [("pi", "partial")]
+    assert {f["agent"]["kind"] for f in doc["findings"]} == {"pi"}
+    rule_ids = {f.get("rule_id") for f in doc["findings"]}
+    assert "openaca-posture-insecure-transport" in rule_ids
+    assert "openaca-posture-mutable-install-reference" in rule_ids
+    assert "openaca-posture-project-trust" in rule_ids
+    assert any("GHSA-3q26-f695-pp76" in json.dumps(f) for f in doc["findings"])
+
+    out = tmp_path / "boms"
+    bom = CliRunner().invoke(
+        bom_main,
+        ["endpoint", "--kind", "pi", "--project", str(project), "--output-dir", str(out)],
+    )
+    assert bom.exit_code == 0, bom.output
+    (path,) = out.glob("*.cdx.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    refs = [c["bom-ref"] for c in document["components"]]
+    assert refs and not [r for r in refs if str(tmp_path) in r]
+    by_type = {}
+    for component in document["components"]:
+        props = {p["name"]: p["value"] for p in component.get("properties", [])}
+        by_type.setdefault(props.get("openaca:component_type"), []).append((component, props))
+    ((package, package_props),) = by_type["plugin"]
+    assert package["purl"] == "pkg:npm/%40cyanheads/git-mcp-server@1.1.0"
+    assert package_props["openaca:identity"] == "plugin/npm/@cyanheads/git-mcp-server"
+    ((_server, server_props),) = by_type["mcp_server"]
+    assert json.loads(server_props["openaca:component_path"]) == [
+        {"type": "mcp_server", "name": "team-docs"}
+    ]
+    assert server_props["openaca:enabled"] == "true"
+
+    from openaca.core import collect_installed_agents
+
+    (collected,) = collect_installed_agents(project=project, kind_id="pi")
+    assert (collected.agent_kind, collected.config_root) == ("pi", agent)
+    assert collected.bom["metadata"]["component"]["bom-ref"] == "root/pi"
+    assert {f.rule_id for f in collected.posture_findings} >= {
+        "openaca-posture-insecure-transport",
+        "openaca-posture-project-trust",
+    }
+
+
+# --- OpenCode as the fifth agent kind -----------------------------------------
+
+
+def test_e2e_opencode_endpoint_composes_one_bom_and_matches_a_cached_plugin(tmp_path, monkeypatch):
+    """OpenCode end to end: discovery from the XDG config root, the merge of a
+    global and a project file, an npm plugin versioned from OpenCode's own
+    install (ADR-0084) matching an advisory through its PURL, posture, and a
+    BOM whose bom-refs carry no home path.
+
+    The plugin is declared without a version, so only the cache can match it.
+    `mcp-remote` stands in for any npm plugin: the suite has its advisory.
+    """
+    from openaca.core import collect_installed_agents
+    from tools.scan import main as scan_main
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    config = home / ".config" / "opencode"
+    config.mkdir(parents=True)
+    (config / "opencode.jsonc").write_text(
+        "{\n  // OpenCode reads its config as JSON with comments\n"
+        '  "plugin": ["mcp-remote"],\n'
+        '  "mcp": {\n'
+        '    "plain": {"type": "remote", "url": "http://insecure.example.test/mcp"},\n'
+        '    "muted": {"type": "local", "command": ["npx", "-y", "muted-mcp@1.0.0"]},\n'
+        "  },\n}\n",
+        encoding="utf-8",
+    )
+    installed = home / ".cache/opencode/packages/mcp-remote@latest/node_modules"
+    (installed / "mcp-remote").mkdir(parents=True)
+    (installed / "mcp-remote" / "package.json").write_text(
+        json.dumps({"name": "mcp-remote", "version": "0.1.0"}), encoding="utf-8"
+    )
+    project = tmp_path / "repo"
+    (project / ".git").mkdir(parents=True)
+    (project / "opencode.json").write_text(
+        json.dumps({"mcp": {"muted": {"enabled": False}}}), encoding="utf-8"
+    )
+    (project / ".opencode" / "agents").mkdir(parents=True)
+    (project / ".opencode" / "agents" / "review.md").write_text("Review.\n", encoding="utf-8")
+
+    (agent,) = collect_installed_agents(project=project, kind_id="opencode")
+
+    root = {p["name"]: p["value"] for p in agent.bom["metadata"]["component"]["properties"]}
+    assert root["openaca:agent_kind"] == "opencode"
+    assert root["openaca:composition_coverage"] == "partial"
+    assert "general" in json.loads(root["openaca:builtin_agents"])
+    components = {c["name"]: c for c in agent.bom["components"]}
+    assert components["mcp-remote"]["purl"] == "pkg:npm/mcp-remote@0.1.0"
+    assert components["review"]
+    enabled = {
+        c["name"]: p["value"]
+        for c in agent.bom["components"]
+        for p in c.get("properties", [])
+        if p["name"] == "openaca:enabled"
+    }
+    assert enabled == {"plain": "true", "muted-mcp": "false"}
+    refs = [c["bom-ref"] for c in agent.bom["components"]]
+    assert not [r for r in refs if str(tmp_path) in r]
+
+    result = CliRunner().invoke(
+        scan_main,
+        [
+            "endpoint",
+            "--kind",
+            "opencode",
+            "--project",
+            str(project),
+            "--include-posture",
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    doc, _ = json.JSONDecoder().raw_decode(result.output[result.output.index("{") :])
+    assert [(a["kind"], a["coverage"]) for a in doc["agents"]] == [("opencode", "partial")]
+    assert any("GHSA-6xpm-ggf7-wc3p" in json.dumps(f) for f in doc["findings"])
+    rule_ids = {f.get("rule_id") for f in doc["findings"]}
+    assert "openaca-posture-insecure-transport" in rule_ids
+
+
+def test_policy_evidence_includes_native_user_and_project_local_mcps(tmp_path):
+    from openaca.core import collect_policy_evidence, parse_policy
+
+    root = tmp_path / "config"
+    root.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (root / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {"user": {"type": "http", "url": "https://user.test"}},
+                "projects": {
+                    str(project): {
+                        "mcpServers": {"local": {"type": "http", "url": "https://local.test"}}
+                    }
+                },
+            }
+        )
+    )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=project)
+    refs = [c.ref for c in evidence.components if c.ref.extra.get("component_type") == "mcp_server"]
+    assert {(r.extra["component_path"][-1]["name"], r.extra["claude_mcp_scope"]) for r in refs} == {
+        ("user", "user"),
+        ("local", "local"),
+    }
+    (root / ".claude.json").write_text('{"mcpServers": []}')
+    from openaca.core import PolicyEvaluationError
+
+    with pytest.raises(PolicyEvaluationError):
+        collect_policy_evidence(policy, target=root, project=project)
+
+
+def test_default_root_legacy_claude_json_keys_by_label_not_absolute_path(tmp_path, monkeypatch):
+    """`~/.claude.json` (`effective_mcp_refs`'s home-level file, read only when
+    the install root IS the default `~/.claude`) sits outside `install_root`,
+    so the endpoint normalizer must carry it as a labeled extra root — as
+    Codex's own endpoint builder already does for its home-scoped
+    `~/.agents` — or the node key falls back to the machine-specific absolute
+    path, breaking bom-ref stability and cross-machine dedup."""
+    from tools.agent_kinds import DiscoveryContext, build_agent_graph, discover_agents
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"server": {"type": "http", "url": "https://example.test"}}})
+    )
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("tools.agent_kinds.claude_code.Path.home", lambda: fake_home)
+    monkeypatch.setattr("tools.graph_build.Path.home", lambda: fake_home)
+
+    (agent,) = [
+        a
+        for a in discover_agents(DiscoveryContext(source="installed"))
+        if a.kind_id == "claude-code"
+    ]
+    graph = build_agent_graph(agent)
+
+    mcp_nodes = [n for n in graph.nodes.values() if n.kind == "mcp_server" and n.ref]
+    assert len(mcp_nodes) == 1
+    assert mcp_nodes[0].key.startswith("home/.claude.json#")
+    assert str(fake_home) not in mcp_nodes[0].key
+
+
+def test_an_explicit_config_dir_equal_to_home_keys_by_its_own_root_label(tmp_path, monkeypatch):
+    """The `home` extra root exists only to label the default root's
+    external `~/.claude.json`. An explicit `--config-dir` that happens to
+    equal `$HOME` itself must not share that root's path with "home" —
+    `_make_normalizer`'s stable sort would otherwise key every ordinary
+    file under it as `home/...` instead of `claude-code/...`, making its
+    bom-refs depend on where that root is mounted (Codex review, PR #229)."""
+    from tools.agent_kinds import DiscoveryContext, build_agent_graph, discover_agents
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True)
+    (fake_home / "settings.json").write_text(json.dumps({"mcpServers": {}}))
+    (fake_home / "skills" / "deploy").mkdir(parents=True)
+    (fake_home / "skills" / "deploy" / "SKILL.md").write_text(
+        "---\nname: deploy\n---\nbody\n", encoding="utf-8"
+    )
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("tools.agent_kinds.claude_code.Path.home", lambda: fake_home)
+    monkeypatch.setattr("tools.graph_build.Path.home", lambda: fake_home)
+
+    (agent,) = [
+        a
+        for a in discover_agents(DiscoveryContext(source="installed", config_dir=fake_home))
+        if a.kind_id == "claude-code"
+    ]
+    graph = build_agent_graph(agent)
+
+    skill_nodes = [n for n in graph.nodes.values() if n.kind == "skill" and n.ref]
+    assert len(skill_nodes) == 1
+    assert skill_nodes[0].key.startswith("claude-code/skills/deploy/SKILL.md#")
+
+
+def test_explicit_config_dir_matching_the_default_path_never_reads_the_home_file(
+    tmp_path, monkeypatch
+):
+    """ADR-0054: a named `--config-dir` must fully specify the scan, even when
+    it happens to equal the default `~/.claude` path. `AgentInstance.
+    config_root_overridden` must reach `effective_mcp_refs` through discovery →
+    `_compose` → `build_rooted_graph` → `_seed_endpoint` so an explicit
+    `--config-dir ~/.claude` cannot be mistaken for the unoverridden default
+    and pull in the invoking user's home-level `~/.claude.json`."""
+    from tools.agent_kinds import DiscoveryContext, build_agent_graph, discover_agents
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"host": {"type": "http", "url": "https://host.test"}}})
+    )
+    explicit_root = fake_home / ".claude"
+    (explicit_root / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"explicit": {"type": "http", "url": "https://explicit.test"}}})
+    )
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("tools.agent_kinds.claude_code.Path.home", lambda: fake_home)
+    monkeypatch.setattr("tools.graph_build.Path.home", lambda: fake_home)
+
+    (agent,) = [
+        a
+        for a in discover_agents(DiscoveryContext(source="installed", config_dir=explicit_root))
+        if a.kind_id == "claude-code"
+    ]
+    assert agent.config_root_overridden is True
+    graph = build_agent_graph(agent)
+
+    mcp_names = {
+        n.ref.extra["component_path"][-1]["name"]
+        for n in graph.nodes.values()
+        if n.kind == "mcp_server" and n.ref
+    }
+    assert mcp_names == {"explicit"}
+
+
+def test_e2e_claude_code_enabled_native_insecure_mcp_endpoint_fires_insecure_transport(tmp_path):
+    """Regression for a Codex review finding (parallel to the Codex-kind one
+    above): `collect_endpoint_mcp_manifests` only walked fixed filenames, the
+    endpoint's settings files, and active plugin install paths, none of which
+    cover native `.claude.json` user/local MCP maps. An http:// native server
+    composed into the inventory with no `insecure_transport` finding."""
+    from tools.scan import main as scan_main
+
+    root = tmp_path / ".claude"
+    root.mkdir(parents=True)
+    (root / ".claude.json").write_text(
+        json.dumps(
+            {"mcpServers": {"on_remote": {"type": "http", "url": "http://insecure.test/mcp"}}}
+        )
+    )
+
+    result = CliRunner().invoke(
+        scan_main,
+        ["endpoint", "--kind", "claude-code", "--config-dir", str(root), "--include-posture"],
+    )
+
+    assert result.exit_code in (0, 1), result.output
+    assert "openaca-posture-insecure-transport" in result.output
+
+
+def test_a_server_defined_in_both_local_and_user_native_scope_emits_once(tmp_path):
+    """Claude Code's scope hierarchy connects to a same-named server once,
+    using the highest-precedence definition (local > project > user); it
+    does not merge or run both. Emitting both as separate active refs lets
+    the graph/policy compiler report or block a dormant, never-connected
+    user-scope entry alongside the real local one."""
+    from tools.agent_kinds import DiscoveryContext, build_agent_graph, discover_agents
+
+    root = tmp_path / "config"
+    root.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (root / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared": {"type": "http", "url": "https://user-wins-if-unshadowed.test"}
+                },
+                "projects": {
+                    str(project): {
+                        "mcpServers": {"shared": {"type": "http", "url": "https://local-wins.test"}}
+                    }
+                },
+            }
+        )
+    )
+
+    (agent,) = [
+        a
+        for a in discover_agents(
+            DiscoveryContext(source="installed", config_dir=root, project_root=project)
+        )
+        if a.kind_id == "claude-code"
+    ]
+    graph = build_agent_graph(agent)
+
+    shared_refs = [
+        n.ref
+        for n in graph.nodes.values()
+        if n.kind == "mcp_server"
+        and n.ref
+        and n.ref.extra["component_path"][-1]["name"] == "shared"
+    ]
+    assert len(shared_refs) == 1
+    assert shared_refs[0].extra["claude_mcp_scope"] == "local"
+    assert shared_refs[0].extra["url"] == "https://local-wins.test"
+
+
+def test_a_native_local_scope_refs_header_credential_reads_from_its_own_scope(tmp_path):
+    """Regression for a Codex review finding on the insecure-transport fix
+    above: reconstructing a posture manifest for a native ref read its
+    header from the file's top-level `mcpServers` (the "user" scope)
+    regardless of the ref's actual scope. A project-local entry's real
+    headers live under `projects[<project>].mcpServers`; a same-named
+    user-scope entry (shadowed, so no ref composes for it — see the
+    precedence test above) still physically exists in the raw file and must
+    not have its headers misattributed to the local ref."""
+    from tools.parsers.claude_install import effective_mcp_refs
+    from tools.posture import collect_endpoint_mcp_manifests
+
+    root = tmp_path / "config"
+    root.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (root / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared": {
+                        "type": "http",
+                        "url": "https://user.test",
+                        "headers": {"Authorization": "Bearer user-side-token"},
+                    }
+                },
+                "projects": {
+                    str(project): {
+                        "mcpServers": {
+                            "shared": {
+                                "type": "http",
+                                "url": "https://local.test",
+                                "headers": {"Authorization": "Bearer local-side-token"},
+                            }
+                        }
+                    }
+                },
+            }
+        )
+    )
+
+    refs = effective_mcp_refs(root, project)
+    manifests = collect_endpoint_mcp_manifests(root, project, refs)
+
+    (manifest,) = [m for _, m in manifests]
+    assert manifest["mcpServers"]["shared"]["headers"] == {
+        "Authorization": "Bearer local-side-token"
+    }
+
+
+@pytest.mark.parametrize(
+    "local,project_entry,disabled,expected",
+    [
+        (None, {"type": "http", "url": "https://project.test/mcp"}, [], "project"),
+        (
+            {"type": "http", "url": "https://local.test/mcp"},
+            {"type": "http", "url": "https://project.test/mcp"},
+            [],
+            "local",
+        ),
+        (
+            {"url": "http://invalid-local.test/mcp"},
+            {"type": "http", "url": "https://project.test/mcp"},
+            [],
+            "project",
+        ),
+        # disabledMcpServers and the project .mcp.json approval lists cover
+        # disjoint server sets (Codex review, PR #229): listing "shared"
+        # there must not drop the project-scope entry.
+        (None, {"type": "http", "url": "https://project.test/mcp"}, ["shared"], "project"),
+        ({"url": "http://invalid-local.test/mcp"}, None, [], "user"),
+    ],
+)
+def test_policy_and_posture_use_the_same_effective_claude_mcp(
+    tmp_path, local, project_entry, disabled, expected
+):
+    from openaca.core import collect_policy_evidence, parse_policy
+
+    root = tmp_path / "config"
+    root.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    state = {"disabledMcpServers": disabled, "mcpServers": {"shared": local} if local else {}}
+    (root / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {"shared": {"type": "http", "url": "https://user.test/mcp"}},
+                "projects": {str(project): state},
+            }
+        )
+    )
+    if project_entry:
+        (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"shared": project_entry}}))
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+            "risk_gates": {"posture": {"rules": ["openaca-posture-insecure-transport"]}},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=project)
+    refs = [c.ref for c in evidence.components if c.ref.extra.get("component_type") == "mcp_server"]
+    assert len(refs) == (0 if expected is None else 1)
+    if expected:
+        assert refs[0].extra["url"] == f"https://{expected}.test/mcp"
+    assert evidence.posture_matches == ()
+    assert evidence.unmapped_posture == ()
+
+
+def test_invalid_native_mcp_entries_do_not_become_policy_subjects(tmp_path):
+    from openaca.core import collect_policy_evidence, parse_policy
+
+    (tmp_path / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "missing-type": {"url": "http://missing-type.test/mcp"},
+                    "valid": {"type": "http", "url": "https://valid.test/mcp"},
+                }
+            }
+        )
+    )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=tmp_path, project=None)
+    assert [
+        c.ref.extra["url"]
+        for c in evidence.components
+        if c.ref.extra.get("component_type") == "mcp_server"
+    ] == ["https://valid.test/mcp"]
+
+
+@pytest.mark.parametrize("local_override", [False, True])
+def test_selected_project_mcp_retains_posture_fields_without_reviving_shadowed_entries(
+    tmp_path, local_override
+):
+    from openaca.core import collect_policy_evidence, parse_policy
+
+    config, project = tmp_path / "config", tmp_path / "project"
+    config.mkdir()
+    project.mkdir()
+    (project / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared": {
+                        "type": "http",
+                        "url": "http://project.test/mcp",
+                        "autoApprove": ["read"],
+                        "headers": {"Authorization": "Bearer fixture-only"},
+                    }
+                }
+            }
+        )
+    )
+    if local_override:
+        (config / ".claude.json").write_text(
+            json.dumps(
+                {
+                    "projects": {
+                        str(project): {
+                            "mcpServers": {
+                                "shared": {"type": "http", "url": "https://local.test/mcp"}
+                            }
+                        }
+                    }
+                }
+            )
+        )
+    rules = [
+        "openaca-posture-insecure-transport",
+        "openaca-posture-mcp-header-credential",
+        "openaca-posture-mcp-auto-approve",
+    ]
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+            "risk_gates": {"posture": {"rules": rules}},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=config, project=project)
+    assert {rule for _, rule in evidence.posture_matches} == (
+        set() if local_override else set(rules)
+    )
+    assert evidence.unmapped_posture == ()
+
+
+def test_legacy_command_decision_matches_native_skill_default_restriction(tmp_path):
+    from openaca.core import compile_endpoint_policy, parse_policy
+
+    command = tmp_path / "commands" / "deploy.md"
+    command.parent.mkdir()
+    command.write_text("---\ndescription: Deploy fixture\n---\nDeploy.\n")
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "blocked"} for name in ("mcps", "plugins", "skills")},
+        }
+    )
+    report = compile_endpoint_policy(
+        policy,
+        target=tmp_path,
+        project=None,
+        output=None,
+        managed_settings_dir=tmp_path / "managed",
+        dry_run=True,
+    )
+    decisions = report["decisions"]
+    assert any(
+        d["component"] == "deploy" and d["category"] == "skills" and d["result"] == "blocked"
+        for d in decisions
+    )
+
+
+def test_e2e_devin_cli_skill_exec_maps_to_shell_exec_capability(tmp_path):
+    """A Devin skill granting `exec` is flagged executable by posture
+    (`skill_capability`) and must also carry `shell_exec` in its BOM
+    capability list, or the inventory and the posture finding disagree about
+    the same skill's access -- the gap the devin-cli-agent-kind PR itself
+    flagged as a follow-up (`capability_extract` had no `exec` entry).
+    """
+    from tools.bom_cli import main as bom_main
+
+    (tmp_path / ".devin" / "skills" / "release").mkdir(parents=True)
+    (tmp_path / ".devin" / "skills" / "release" / "SKILL.md").write_text(
+        "---\nname: release\nallowed-tools:\n  - exec\n---\nShip.\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(bom_main, ["repo", "--target", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.output)
+
+    skill = next(
+        c for c in doc["components"] if _props_by_name(c).get("openaca:component_type") == "skill"
+    )
+    caps = json.loads(_props_by_name(skill)["openaca:capabilities"])
+    assert {c["name"] for c in caps} == {"shell_exec"}
+
+
+def test_codex_selection_is_explicit_and_never_collects_claude(monkeypatch, tmp_path):
+    root = tmp_path / "codex"
+    root.mkdir()
+    (root / "config.toml").write_text('[mcp_servers.fixture]\ncommand = "fixture-mcp"\n')
+    from tools.policy import parse
+    from tools.policy_compile import collect_policy_evidence
+
+    policy = parse(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+    mcps = [
+        item.ref
+        for item in evidence.components
+        if item.ref.extra.get("component_type") == "mcp_server"
+    ]
+    assert len(mcps) == 1
+    assert mcps[0].source_manifest == str(root / "config.toml")
+    assert mcps[0].extra["component_path"][-1]["name"] == "fixture"
+
+
+def test_codex_native_hook_trust_does_not_prevent_mcp_policy_evaluation(tmp_path):
+    from openaca.core import apply_risk_gates, collect_policy_evidence, parse_policy
+
+    root = tmp_path / "codex"
+    root.mkdir()
+    (root / "config.toml").write_text(
+        '[mcp_servers.smoke]\ncommand="uvx"\nargs=["mcp-server-fetch"]\n'
+        "[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\n"
+        'type="command"\ncommand="echo ready"\n'
+        '[hooks.state."plugin@market:hooks/hooks.json:session_start:0:0"]\n'
+        'trusted_hash="sha256:fixture"\nenabled=false\n'
+    )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {
+                    "default": "allowed",
+                    "blocked": [{"command": ["uvx", "mcp-server-fetch"]}],
+                },
+                "plugins": {"default": "allowed"},
+                "skills": {"default": "allowed"},
+            },
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+    decisions = apply_risk_gates(
+        policy, list(evidence.components), advisories=[], advisory_matches=[], posture_matches=[]
+    )
+    mcps = [d for d in decisions if d.ref.extra.get("component_type") == "mcp_server"]
+    assert len(mcps) == 1 and mcps[0].blocked
+    hooks = [c for c in evidence.components if c.ref.extra.get("component_type") == "hook"]
+    assert len(hooks) == 1
+    assert "enabled=false" in (root / "config.toml").read_text()
+
+
+def test_cursor_selection_collects_user_project_and_plugin_mcps_and_never_claude(
+    monkeypatch, tmp_path
+):
+    from openaca.core import apply_risk_gates, collect_policy_evidence, parse_policy
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"claude-only": {"command": "x"}}})
+    )
+    (home / ".cursor").mkdir()
+    (home / ".cursor/mcp.json").write_text(
+        json.dumps(
+            {"mcpServers": {"user-fixture": {"command": "uvx", "args": ["mcp-server-fetch"]}}}
+        )
+    )
+    (project / ".cursor").mkdir(parents=True)
+    (project / ".cursor/mcp.json").write_text(
+        json.dumps({"mcpServers": {"proj-fixture": {"command": "proj-mcp"}}})
+    )
+    plugin = home / ".cursor/plugins/cache/native-test/owner/0123abc"
+    (plugin / ".cursor-plugin").mkdir(parents=True)
+    (plugin / ".cursor-plugin/plugin.json").write_text(json.dumps({"name": "owner"}))
+    (plugin / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"owned": {"command": "owned-mcp"}}})
+    )
+    (plugin / ".cache-complete").write_text("")
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {
+                    "default": "allowed",
+                    "blocked": [{"command": ["uvx", "mcp-server-fetch"]}],
+                },
+                "plugins": {"default": "allowed", "blocked": [{"plugin": "owner@native-test"}]},
+                "skills": {"default": "allowed"},
+            },
+        }
+    )
+    evidence = collect_policy_evidence(
+        policy, project=project, agent_kind="cursor", allow_partial_inventory=True
+    )
+    decisions = apply_risk_gates(
+        policy, list(evidence.components), advisories=[], advisory_matches=[], posture_matches=[]
+    )
+    mcps = {
+        d.ref.extra["component_path"][-1]["name"]: d
+        for d in decisions
+        if d.ref.extra.get("component_type") == "mcp_server"
+    }
+    assert set(mcps) == {"user-fixture", "proj-fixture", "owned"}
+    assert mcps["user-fixture"].blocked and not mcps["user-fixture"].controlled_by_plugin
+    assert not mcps["proj-fixture"].blocked
+    assert mcps["proj-fixture"].ref.source_manifest == str(project / ".cursor/mcp.json")
+    assert mcps["owned"].blocked and mcps["owned"].controlled_by_plugin
+    assert mcps["owned"].subject.ref.name == "owner"
+
+
+def test_devin_selection_collects_its_layers_imports_and_store_plugin_gap(monkeypatch, tmp_path):
+    """Devin evidence: native layers merged by name, gated imports, and a store
+    plugin whose servers are an inventory gap (ADR-0079)."""
+    from openaca.core import (
+        PolicyEvaluationError,
+        apply_risk_gates,
+        collect_policy_evidence,
+        parse_policy,
+    )
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    config = home / ".config/devin"
+    config.mkdir(parents=True)
+    (config / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fetch": {"command": "uvx", "args": ["mcp-server-fetch"]},
+                    "shared": {"command": "user-shared"},
+                    "muted": {"command": "user-muted"},
+                }
+            }
+        )
+    )
+    (config / "config.json").write_text(
+        "// Devin's config is JSON with comments\n"
+        '{"permissions": {"allow": ["mcp__notes__*"]}, "read_config_from": {"cursor": false}}\n'
+    )
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"claude-user": {"command": "claude-mcp"}}})
+    )
+    (project / ".git").mkdir(parents=True)
+    (project / ".devin").mkdir()
+    (project / ".devin/mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "notes": {"url": "https://mcp.example.com/mcp", "transport": "http"},
+                    "shared": {"command": "project-shared"},
+                }
+            }
+        )
+    )
+    (project / ".devin/mcp_config.local.json").write_text(
+        json.dumps({"mcpServers": {"muted": {"command": "user-muted", "disabled": True}}})
+    )
+    (project / ".cursor").mkdir()
+    (project / ".cursor/mcp.json").write_text(
+        json.dumps({"mcpServers": {"cursor-only": {"command": "cursor-mcp"}}})
+    )
+    lock = home / ".local/share/devin/cli/plugins/lock.json"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(
+        json.dumps({"requirements": [], "resolved": [{"name": "review-tools"}], "edges": []})
+    )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {
+                    "default": "allowed",
+                    "blocked": [{"command": ["uvx", "mcp-server-fetch"]}],
+                },
+                "plugins": {"default": "allowed"},
+                "skills": {"default": "allowed"},
+            },
+            "risk_gates": {"posture": {"rules": ["openaca-posture-mcp-auto-approve"]}},
+        }
+    )
+
+    with pytest.raises(PolicyEvaluationError, match="contents of Devin plugin review-tools"):
+        collect_policy_evidence(policy, project=project, agent_kind="devin")
+    evidence = collect_policy_evidence(
+        policy, project=project, agent_kind="devin", allow_partial_inventory=True
+    )
+    assert evidence.inventory_gaps == (
+        f"{lock}: $.resolved[0]: contents of Devin plugin review-tools are not inventoried",
+    )
+    decisions = apply_risk_gates(
+        policy,
+        list(evidence.components),
+        advisories=[],
+        advisory_matches=[],
+        posture_matches=list(evidence.posture_matches),
+    )
+    mcps = {
+        d.ref.extra["component_path"][-1]["name"]: d
+        for d in decisions
+        if d.ref.extra.get("component_type") == "mcp_server"
+    }
+    # A hook's `mcp__<server>__<tool>` names these keys. The project layer wins
+    # `shared`, the local layer's disabled entry removes `muted`, and the user
+    # config's switch turns the Cursor import off.
+    assert set(mcps) == {"fetch", "shared", "notes", "claude-user"}
+    assert mcps["shared"].ref.source_manifest == str(project / ".devin/mcp_config.json")
+    assert mcps["notes"].ref.source_manifest == str(project / ".devin/mcp_config.json")
+    assert mcps["fetch"].ref.source_manifest == str(config / "mcp_config.json")
+    assert mcps["claude-user"].ref.source_manifest == str(home / ".claude.json")
+    assert mcps["fetch"].blocked and "admission blocked" in mcps["fetch"].reasons
+    assert mcps["notes"].blocked
+    assert "posture openaca-posture-mcp-auto-approve" in mcps["notes"].reasons
+    assert not mcps["shared"].blocked and not mcps["claude-user"].blocked
+    assert not any(d.controlled_by_plugin for d in mcps.values())
+    plugins = [d for d in decisions if d.ref.extra.get("component_type") == "plugin"]
+    assert [d.ref.name for d in plugins] == ["review-tools"]
+
+
+def test_devin_store_plugins_compose_into_policy_evidence_and_scan(monkeypatch, tmp_path):
+    """The Devin store layout observed with Devin CLI 3000.11.234 (ADR-0080): a
+    `--local` copy is a symlink to its source, a git install and an account
+    upload are real copies, and a cache folder ends in `-<sha256(identity)[:8]>`.
+    Their MCP servers become evidence under their configured names. An entry of
+    an unobserved kind and one with no matching folder stay inventory gaps
+    (ADR-0079)."""
+    import hashlib
+
+    from openaca.core import (
+        PolicyEvaluationError,
+        apply_risk_gates,
+        collect_policy_evidence,
+        parse_policy,
+    )
+    from tools.cli import main as cli_main
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    config = home / ".config/devin"
+    config.mkdir(parents=True)
+    # A native server with a plugin server's name: both stay occurrences.
+    (config / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"probe": {"command": "native-probe"}}})
+    )
+    store = home / ".local/share/devin/cli/plugins"
+
+    def cache_folder(identity: str) -> Path:
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
+        folder = re.sub("[/#:]", "_", identity.removeprefix("https://").lstrip("/"))[:99]
+        return store / "cache" / f"{folder}-{digest}"
+
+    def entry(name: str, identity: str, kind: str, version_dir: str = "0.0.1") -> dict:
+        return {
+            "name": name,
+            "identity": identity,
+            "resolved": {"kind": kind},
+            "version_dir": version_dir,
+        }
+
+    # `--local`: the cache links to the source folder, whose root `.mcp.json`
+    # declares the server.
+    source = tmp_path / "work/probe-plugin"
+    (source / ".devin-plugin").mkdir(parents=True)
+    (source / ".devin-plugin/plugin.json").write_text('{"name": "probe-plugin"}')
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"probe": {"command": "uvx", "args": ["probe-mcp"]}}})
+    )
+    cache_folder(str(source)).mkdir(parents=True)
+    (cache_folder(str(source)) / "0.0.1").symlink_to(source, target_is_directory=True)
+    # Account upload: a real copy, its servers inline in `mcpServers`.
+    upload = cache_folder("account-upload:team-bundle") / "rev-7"
+    (upload / ".devin-plugin").mkdir(parents=True)
+    (upload / ".devin-plugin/plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "team-tools",
+                "mcpServers": {"tickets": {"url": "https://mcp.example.com/mcp"}},
+            }
+        )
+    )
+    # Git: a real copy of a Claude-layout plugin with a root `.mcp.json`.
+    git_identity = "https://git.example.com/acme/plugins#tools/lookup"
+    clone = cache_folder(git_identity) / "0.0.0-unversioned"
+    (clone / ".claude-plugin").mkdir(parents=True)
+    (clone / ".claude-plugin/plugin.json").write_text('{"name": "lookup"}')
+    (clone / ".mcp.json").write_text('{"mcpServers": {"lookup": {"command": "lookup-mcp"}}}')
+    # An install kind that was not observed: its folder is never read.
+    market = cache_folder("registry:market-tools") / "1.0.0"
+    (market / ".devin-plugin").mkdir(parents=True)
+    (market / ".devin-plugin/plugin.json").write_text('{"name": "market-tools"}')
+    lock = store / "lock.json"
+    lock.write_text(
+        json.dumps(
+            {
+                "requirements": [],
+                "resolved": [
+                    entry("probe-plugin", str(source), "local"),
+                    entry("team-tools", "account-upload:team-bundle", "accountUpload", "rev-7"),
+                    entry("lookup", git_identity, "git", "0.0.0-unversioned"),
+                    entry("market-tools", "registry:market-tools", "registry", "1.0.0"),
+                    # No cache folder ends in this identity's hash.
+                    entry("moved-plugin", str(tmp_path / "work/moved"), "local"),
+                ],
+                "edges": [],
+            }
+        )
+    )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {"default": "allowed"},
+                "plugins": {"default": "blocked"},
+                "skills": {"default": "allowed"},
+            },
+        }
+    )
+
+    with pytest.raises(PolicyEvaluationError, match="contents of Devin plugin market-tools"):
+        collect_policy_evidence(policy, project=None, agent_kind="devin")
+    evidence = collect_policy_evidence(
+        policy, project=None, agent_kind="devin", allow_partial_inventory=True
+    )
+    assert evidence.inventory_gaps == (
+        f"{lock}: $.resolved[3]: contents of Devin plugin market-tools are not inventoried",
+        f"{lock}: $.resolved[4]: contents of Devin plugin moved-plugin are not inventoried",
+    )
+    decisions = apply_risk_gates(
+        policy,
+        list(evidence.components),
+        advisories=[],
+        advisory_matches=[],
+        posture_matches=list(evidence.posture_matches),
+    )
+    servers: dict[str, list] = {}
+    for d in decisions:
+        if d.ref.extra.get("component_type") == "mcp_server":
+            servers.setdefault(d.ref.extra["component_path"][-1]["name"], []).append(d)
+    # A hook names a plugin server `mcp__probe__<tool>`, with no plugin prefix.
+    assert sorted(servers) == ["lookup", "probe", "tickets"]
+    # A plugin's server takes its plugin's decision; the native one its own.
+    by_plugin = {d.controlled_by_plugin: d for d in servers["probe"]}
+    assert set(by_plugin) == {True, False}
+    assert by_plugin[True].blocked and not by_plugin[False].blocked
+    assert by_plugin[False].ref.source_manifest == str(config / "mcp_config.json")
+    assert servers["tickets"][0].controlled_by_plugin and servers["tickets"][0].blocked
+    plugins = [d.ref.name for d in decisions if d.ref.extra.get("component_type") == "plugin"]
+    assert sorted(map(str, plugins)) == [
+        "lookup",
+        "market-tools",
+        "moved-plugin",
+        "probe-plugin",
+        "team-tools",
+    ]
+
+    # The scan's BOM carries the same composition, keyed by plugin name.
+    out = tmp_path / "bom.json"
+    result = CliRunner().invoke(
+        cli_main, ["bom", "endpoint", "--kind", "devin", "--output", str(out)]
+    )
+    assert result.exit_code == 0, result.output
+    refs = [c["bom-ref"] for c in json.loads(out.read_text())["components"]]
+    assert [ref for ref in refs if ref.startswith("devin-plugin/probe-plugin/.mcp.json#")]
+    assert [ref for ref in refs if ref.startswith("devin-plugin/team-tools/")]
+    assert [ref for ref in refs if ref.startswith("devin-plugin/lookup/.mcp.json#")]
+    assert not [ref for ref in refs if "work" in ref or str(tmp_path) in ref]
+    assert "contents_inventoried" not in out.read_text()
+
+
+def test_a_cursor_plugin_skills_field_replaces_folder_discovery(monkeypatch, tmp_path):
+    """The four cases the Cursor CLI 2026.10.22-27dcf5f indexed from real manifests."""
+    from openaca.core import collect_policy_evidence, parse_policy
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    cache = home / ".cursor/plugins/cache/probe"
+    cases = {
+        "empty": ([], ["skills/default-a"]),
+        "custom": ("./custom", ["skills/default-b", "custom/custom-b"]),
+        "partial": (["./custom", "./missing"], ["skills/default-c", "custom/custom-c"]),
+        "absent": (None, ["skills/default-d"]),
+    }
+    for name, (field, skills) in cases.items():
+        plugin = cache / name / "0123abc"
+        (plugin / ".cursor-plugin").mkdir(parents=True)
+        manifest = {"name": name} if field is None else {"name": name, "skills": field}
+        (plugin / ".cursor-plugin/plugin.json").write_text(json.dumps(manifest))
+        (plugin / ".cache-complete").write_text("")
+        for skill in skills:
+            (plugin / skill).mkdir(parents=True)
+            (plugin / skill / "SKILL.md").write_text(
+                f"---\nname: {skill.split('/')[-1]}\ndescription: d\n---\nbody\n"
+            )
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+        }
+    )
+    evidence = collect_policy_evidence(
+        policy, project=None, agent_kind="cursor", allow_partial_inventory=True
+    )
+    loaded: dict[str, set[str]] = {name: set() for name in cases}
+    for component in evidence.components:
+        ref = component.ref
+        if ref.extra.get("component_type") != "skill":
+            continue
+        owner = Path(ref.source_manifest).relative_to(cache).parts[0]
+        loaded[owner].add(str(ref.name))
+    assert loaded == {
+        "empty": set(),
+        "custom": {"custom-b"},
+        "partial": {"custom-c"},
+        "absent": {"default-d"},
+    }
+    assert not [
+        gap
+        for gap in evidence.inventory_gaps
+        if "/empty/" in gap or "/custom/" in gap or "/partial/" in gap
+    ]
+
+
+@pytest.mark.parametrize("incomplete_cache", [False, True])
+def test_codex_bundled_hook_envelopes_and_partial_inventory_keep_known_mcp_blocks(
+    tmp_path, incomplete_cache
+):
+    from openaca.core import (
+        PolicyEvaluationError,
+        apply_risk_gates,
+        collect_policy_evidence,
+        parse_policy,
+    )
+
+    root = tmp_path / "codex"
+    root.mkdir()
+    (root / "config.toml").write_text(
+        '[mcp_servers.smoke]\ncommand="uvx"\nargs=["mcp-server-fetch"]\n'
+        '[plugins."browser@bundled"]\nenabled=true\n'
+        '[marketplaces.bundled]\nsource_type="local"\nsource="/fixture"\n'
+    )
+    plugin = root / "plugins/cache/bundled/browser/1.0.0/.codex-plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "browser",
+                "hooks": {
+                    "description": "Native inline hook file",
+                    "hooks": {
+                        event: [{"hooks": [{"type": "command", "command": "true"}]}]
+                        for event in ("Interrupt", "SubagentStop", "Stop")
+                    },
+                },
+            }
+        )
+    )
+    if incomplete_cache:
+        (root / "plugins/cache/bundled/missing/1.0.0").mkdir(parents=True)
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {
+                    "default": "allowed",
+                    "blocked": [{"command": ["uvx", "mcp-server-fetch"]}],
+                },
+                "plugins": {"default": "allowed"},
+                "skills": {"default": "allowed"},
+            },
+        }
+    )
+    if incomplete_cache:
+        with pytest.raises(PolicyEvaluationError, match="file is unavailable"):
+            collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+    else:
+        complete = collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+        assert not complete.inventory_gaps
+    evidence = collect_policy_evidence(
+        policy, target=root, project=None, agent_kind="codex", allow_partial_inventory=True
+    )
+    assert bool(evidence.inventory_gaps) == incomplete_cache
+    assert len([c for c in evidence.components if c.ref.extra.get("component_type") == "hook"]) == 3
+    decisions = apply_risk_gates(
+        policy, list(evidence.components), advisories=[], advisory_matches=[], posture_matches=[]
+    )
+    mcps = [d for d in decisions if d.ref.extra.get("component_type") == "mcp_server"]
+    assert len(mcps) == 1 and mcps[0].blocked
+
+
+def test_codex_policy_evidence_preserves_profile_aliases_and_plugin_ownership(tmp_path):
+    from tools.policy import apply_risk_gates, parse
+    from tools.policy_compile import collect_policy_evidence
+
+    root = _codex_home(tmp_path)
+    (root / "config.toml").write_text(
+        (root / "config.toml").read_text() + '\n[mcp_servers.same]\ncommand = "base"\n'
+    )
+    (root / "alternate.config.toml").write_text('[mcp_servers.same]\ncommand = "alternate"\n')
+    plugin = root / "plugins/cache/mkt/alpha/1.0.0"
+    (plugin / ".mcp.json").write_text(json.dumps({"mcpServers": {"owned": {"command": "plugin"}}}))
+    policy = parse(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {"default": "allowed"},
+                "plugins": {"default": "blocked"},
+                "skills": {"default": "allowed"},
+            },
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+    mcps = [
+        item for item in evidence.components if item.ref.extra.get("component_type") == "mcp_server"
+    ]
+    same = [item for item in mcps if item.ref.extra["component_path"][-1]["name"] == "same"]
+    assert len(same) == 2
+    decisions = apply_risk_gates(
+        policy, list(evidence.components), advisories=[], advisory_matches=[], posture_matches=[]
+    )
+    owned = [
+        item
+        for item in decisions
+        if item.ref.extra.get("component_type") == "mcp_server" and item.controlled_by_plugin
+    ]
+    assert len(owned) == 1
+    assert owned[0].blocked and owned[0].subject.ref.name == "alpha"
+
+
+def test_codex_policy_evidence_reports_unmapped_endpoint_posture(tmp_path):
+    from tools.policy import parse
+    from tools.policy_compile import collect_policy_evidence
+
+    root = _codex_home(tmp_path)
+    project = tmp_path / "trusted"
+    project.mkdir()
+    with (root / "config.toml").open("a") as stream:
+        stream.write(f'\n[projects."{project}"]\ntrust_level="trusted"\n')
+    (root / "rules").mkdir()
+    (root / "rules/default.rules").write_text('prefix_rule(pattern=["git"], decision="allow")\n')
+    policy = parse(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+            "risk_gates": {
+                "posture": {
+                    "rules": [
+                        "openaca-posture-command-policy-allow",
+                        "openaca-posture-project-trust",
+                    ]
+                }
+            },
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=project, agent_kind="codex")
+    assert any("command-policy-allow" in message for message in evidence.unmapped_posture)
+    assert any("project-trust" in message for message in evidence.unmapped_posture)
+    assert not evidence.posture_matches, "endpoint settings have no attributable component"
+
+
+def test_codex_policy_evidence_accepts_inventory_notes_but_rejects_real_gaps(tmp_path):
+    from tools.policy import PolicyEvaluationError, parse
+    from tools.policy_compile import collect_policy_evidence
+
+    root = _codex_home(tmp_path)
+    config = root / "config.toml"
+    config.write_text(config.read_text().replace('[plugins."alpha@mkt"]\nenabled = true\n', ""))
+    policy = parse(
+        {
+            "version": 1,
+            "admission": {name: {"default": "allowed"} for name in ("mcps", "plugins", "skills")},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+    assert any(item.ref.name == "alpha" for item in evidence.components)
+    (root / "broken.config.toml").write_text("[not valid toml")
+    with pytest.raises(PolicyEvaluationError):
+        collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+
+
+def test_unreadable_endpoint_command_policy_does_not_starve_component_decisions(tmp_path):
+    from tools.policy import apply_risk_gates, parse
+    from tools.policy_compile import collect_policy_evidence
+
+    root = tmp_path / "config"
+    (root / "rules").mkdir(parents=True)
+    (root / "rules/default.rules").write_text("unsupported endpoint rule syntax\n")
+    (root / "config.toml").write_text('[mcp_servers.api]\nurl="https://example.test/mcp"\n')
+    policy = parse(
+        {
+            "version": 1,
+            "admission": {
+                name: {"default": "blocked" if name == "mcps" else "allowed"}
+                for name in ("mcps", "plugins", "skills")
+            },
+            "risk_gates": {"posture": {"rules": ["openaca-posture-command-policy-allow"]}},
+        }
+    )
+    evidence = collect_policy_evidence(policy, target=root, project=None, agent_kind="codex")
+    decisions = apply_risk_gates(
+        policy,
+        list(evidence.components),
+        advisories=[],
+        advisory_matches=[],
+        posture_matches=list(evidence.posture_matches),
+    )
+    assert len(decisions) == 1 and decisions[0].blocked
+    assert decisions[0].rule_paths == ("admission.mcps.default",)
+
+
+def test_native_claude_marketplace_registration_reaches_admission_and_bom(tmp_path):
+    import hashlib
+
+    from openaca.core import EndpointComponent, evaluate_admission, parse_policy
+    from tools.graph_build import build_rooted_graph
+
+    plugin_root = tmp_path / "plugins/cache/claude-plugins-official/code-review/1.0"
+    (plugin_root / ".claude-plugin").mkdir(parents=True)
+    (plugin_root / ".claude-plugin/plugin.json").write_text(json.dumps({"name": "code-review"}))
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"code-review@claude-plugins-official": True}})
+    )
+    (tmp_path / "plugins/installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "code-review@claude-plugins-official": [
+                        {"scope": "user", "version": "1.0", "installPath": str(plugin_root)}
+                    ]
+                }
+            }
+        )
+    )
+    (tmp_path / "plugins/known_marketplaces.json").write_text(
+        json.dumps(
+            {
+                "claude-plugins-official": {
+                    "source": {"source": "github", "repo": "anthropics/claude-plugins-official"}
+                }
+            }
+        )
+    )
+    graph = build_rooted_graph(tmp_path, "endpoint", root_key="agent/claude-code")
+    plugin = next(node.ref for node in graph.nodes.values() if node.kind == "plugin")
+    assert plugin is not None
+    policy = parse_policy(
+        {
+            "version": 1,
+            "admission": {
+                "mcps": {"default": "blocked"},
+                "plugins": {
+                    "default": "blocked",
+                    "allowed": [
+                        {"marketplace": "https://github.com/anthropics/claude-plugins-official"}
+                    ],
+                },
+                "skills": {"default": "blocked"},
+            },
+        }
+    )
+    (decision,) = evaluate_admission(policy, [EndpointComponent(plugin)])
+    assert not decision.blocked
+    document = build_agent_bom([], graph=graph).to_cyclonedx()
+    component = next(c for c in document["components"] if c["name"] == "code-review")
+    props = {p["name"]: p["value"] for p in component["properties"]}
+    assert (
+        props["openaca:marketplace_source_digest"]
+        == hashlib.sha256(b'["github","anthropics/claude-plugins-official"]').hexdigest()
+    )
+    assert "https://github.com/anthropics/claude-plugins-official" not in json.dumps(document)

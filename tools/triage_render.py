@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from tools.triage import TriageCard
+from tools.triage import _BASE_SCOPE_LIMITS, TriageCard, _path_label
 
 TriageFormat = Literal["text", "markdown", "json"]
 
@@ -178,10 +178,6 @@ def _agent_label(card: TriageCard) -> str | None:
     return f"{card.agent_kind}/{card.agent_id}"
 
 
-def _path_label(path: list[dict[str, str]]) -> str:
-    return " -> ".join(f"{item['type']} {item['name']}" for item in path) or "<unknown>"
-
-
 def _path_label_code_span(path: list[dict[str, str]]) -> str:
     """Render a composition path for a single-backtick Markdown code span.
 
@@ -209,10 +205,7 @@ def _escape_markdown(text: str) -> str:
 
 
 def _report_scope_limits(cards: list[TriageCard]) -> list[str]:
-    limits = {
-        "Static composition report; runtime behavior was not observed.",
-        "Exposure priority uses scan evidence only and is not proof of exploitability.",
-    }
+    limits = set(_BASE_SCOPE_LIMITS)
     for card in cards:
         limits.update(card.scope_limits)
     return sorted(limits)

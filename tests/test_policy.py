@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from dataclasses import replace
+from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -13,8 +17,10 @@ from tools.policy import (
     PluginTarget,
     PolicyEvaluationError,
     PolicyValidationError,
+    VulnerabilityGate,
     apply_risk_gates,
     load,
+    matches_vulnerability_gate,
     parse,
 )
 from tools.policy_claude import compile_policy
@@ -50,6 +56,44 @@ def _policy(**risk_gates: object):
 
 def _mcp(command: list[str]) -> ComponentRef:
     return ComponentRef(extra={"component_type": "mcp_server", "mcp_command": command})
+
+
+@pytest.mark.parametrize("default", ["allowed", "blocked"])
+@pytest.mark.parametrize("source", ["/local/marketplace", "file:///local/marketplace"])
+@pytest.mark.parametrize("explicit", [None, "allowed", "blocked"])
+def test_local_marketplace_sources_keep_admission_decisions(default, source, explicit):
+    plugin = ComponentRef(
+        name="demo",
+        extra={
+            "component_type": "plugin",
+            "marketplace": "local",
+            "marketplace_source": source,
+        },
+    )
+    document = {
+        "version": 1,
+        "admission": {
+            "mcps": {"default": "allowed"},
+            "skills": {"default": "allowed"},
+            "plugins": {
+                "default": default,
+                "allowed": [{"marketplace": "https://github.com/acme/approved"}],
+                "blocked": [{"marketplace": "https://github.com/acme/blocked"}],
+            },
+        },
+    }
+    if explicit is not None:
+        document["admission"]["plugins"][explicit].append({"plugin": "demo@local"})
+    policy = parse(document)
+    decisions = apply_risk_gates(
+        policy,
+        [EndpointComponent(plugin, None)],
+        advisories=[],
+        advisory_matches=[],
+        posture_matches=[],
+    )
+    assert len(decisions) == 1
+    assert decisions[0].blocked == ((explicit or default) == "blocked")
 
 
 def test_policy_requires_exact_v1_shape():
@@ -827,8 +871,8 @@ def test_severity_gate_fails_closed_on_an_advisory_with_no_derivable_severity():
     label nor a parseable CVSS vector derives to severity "UNKNOWN".
     Treating that as "below threshold" would silently admit a component
     with a real, matched vulnerability finding just because the severity
-    data happened to be missing — the same "not evidence that it is clean"
-    principle the non-queryable-component check already enforces."""
+    data happened to be missing. Unlike missing lookup coverage, a matched
+    advisory needs its severity evaluated to decide the configured gate."""
     policy = _policy(vulnerabilities={"severity_at_least": "high"})
     mcp = _mcp(["npx", "-y", "safe-mcp"])
 
@@ -840,6 +884,133 @@ def test_severity_gate_fails_closed_on_an_advisory_with_no_derivable_severity():
             advisory_matches=[(mcp, "GHSA-1234")],
             posture_matches=[],
         )
+
+
+_GATE_PRIMARY = "GHSA-aaaa-bbbb-cccc"
+_GATE_ALIAS = "CVE-2026-10001"
+_GATE_UNRELATED = "CVE-2026-99999"
+_RANK = {"NONE": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+# (case name, advisory body beyond id/aliases, severity the advisory derives to).
+# `None` is an unevaluable severity: no upstream label and no parseable vector.
+_GATE_ADVISORIES: list[tuple[str, dict, str | None]] = [
+    *(
+        (f"label {label}", {"database_specific": {"severity": label}}, derived)
+        for label, derived in [
+            ("NONE", "NONE"),
+            ("LOW", "LOW"),
+            ("MODERATE", "MEDIUM"),
+            ("moderate", "MEDIUM"),
+            ("MEDIUM", "MEDIUM"),
+            ("HIGH", "HIGH"),
+            ("CRITICAL", "CRITICAL"),
+        ]
+    ),
+    (
+        "cvss v3 critical",
+        {
+            "severity": [
+                {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+            ]
+        },
+        "CRITICAL",
+    ),
+    (
+        "cvss v3 low",
+        {
+            "severity": [
+                {"type": "CVSS_V3", "score": "CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"}
+            ]
+        },
+        "LOW",
+    ),
+    ("no severity data", {}, None),
+    ("unrecognised label", {"database_specific": {"severity": "IMPORTANT"}}, None),
+    ("unparseable vector", {"severity": [{"type": "CVSS_V3", "score": "not-a-vector"}]}, None),
+]
+
+_GATE_ID_SETS: list[tuple[str, list[str]]] = [
+    ("no ids", []),
+    ("primary id", [_GATE_PRIMARY]),
+    ("alias", [_GATE_ALIAS]),
+    ("unrelated id", [_GATE_UNRELATED]),
+]
+
+_GATE_FLOORS: list[str | None] = [None, "none", "low", "medium", "high", "critical"]
+
+
+def _gate_cases():
+    for floor in _GATE_FLOORS:
+        for ids_name, ids in _GATE_ID_SETS:
+            if floor is None and not ids:
+                continue
+            for advisory_name, body, derived in _GATE_ADVISORIES:
+                yield pytest.param(
+                    floor, ids, body, derived, id=f"{floor}-{ids_name}-{advisory_name}"
+                )
+
+
+def _expected_gate_outcome(floor: str | None, ids: list[str], derived: str | None) -> object:
+    if {_GATE_PRIMARY, _GATE_ALIAS} & set(ids):
+        return True
+    if floor is None:
+        return False
+    if derived is None:
+        return PolicyEvaluationError
+    return _RANK[derived] >= _RANK[floor.upper()]
+
+
+@pytest.mark.parametrize(("floor", "ids", "body", "derived"), list(_gate_cases()))
+def test_the_exported_gate_matcher_and_the_evaluator_give_one_answer(floor, ids, body, derived):
+    """`matches_vulnerability_gate` is public so a consumer that watches a gate
+    matches exactly what the gate blocks. This walks every floor, every way an
+    id can match, and every severity an advisory can derive to, and checks the
+    export, the evaluator and an independent expectation agree on each."""
+    gate_document: dict[str, object] = {"ids": ids}
+    if floor is not None:
+        gate_document["severity_at_least"] = floor
+    policy = _policy(vulnerabilities=gate_document)
+    gate = policy.risk_gates.vulnerabilities
+    assert gate is not None
+    advisory = {"id": _GATE_PRIMARY, "aliases": [_GATE_ALIAS], **body}
+    mcp = _mcp(["npx", "-y", "safe-mcp"])
+
+    def exported() -> object:
+        try:
+            return matches_vulnerability_gate(gate, advisory)
+        except PolicyEvaluationError:
+            return PolicyEvaluationError
+
+    def evaluated() -> object:
+        try:
+            (decision,) = apply_risk_gates(
+                policy,
+                [EndpointComponent(mcp)],
+                advisories=[advisory],
+                advisory_matches=[(mcp, _GATE_PRIMARY)],
+                posture_matches=[],
+            )
+        except PolicyEvaluationError:
+            return PolicyEvaluationError
+        return decision.blocked
+
+    expected = _expected_gate_outcome(floor, ids, derived)
+    assert exported() == expected
+    assert evaluated() == expected
+
+
+def test_a_gate_built_directly_takes_the_floor_the_policy_document_takes():
+    """A consumer can hold the gate's parameters itself rather than a parsed
+    policy. The policy document accepts `high`, so a directly built gate must
+    too, and must reject what the document rejects."""
+    assert VulnerabilityGate(severity_at_least="high").severity_at_least == "HIGH"
+    assert matches_vulnerability_gate(
+        VulnerabilityGate(severity_at_least="high"),
+        {"id": _GATE_PRIMARY, "database_specific": {"severity": "CRITICAL"}},
+    )
+    for floor in ("MODERATE", "severe", ""):
+        with pytest.raises(PolicyValidationError, match="severity_at_least must be a severity"):
+            VulnerabilityGate(severity_at_least=floor)
 
 
 def test_standalone_skill_risk_block_is_reported_unenforceable_when_skills_default_allowed():
@@ -1412,3 +1583,353 @@ risk_gates:
         "openaca-posture-api-endpoint-override" in limitation
         for limitation in report["limitations"]
     )
+
+
+# --- `openaca policy compile`, one case per exception branch -----------------
+#
+# Captured before the compilation moved out of `tools/policy_cli.py` into
+# `tools/policy_compile.py`, which retyped every `click` exception the moved
+# bodies raise into `PolicyValidationError` / `PolicyEvaluationError`. These
+# are the evidence that the command line did not move with it: the command
+# already wraps both domain types back into a `click.ClickException`, which
+# exits 1 and prints `Error: <message>`, so each stderr line and exit code
+# below must be byte-identical before and after.
+
+_ADMIT_ALL = """\
+version: 1
+admission:
+  mcps:
+    default: allowed
+  plugins:
+    default: allowed
+  skills:
+    default: allowed
+"""
+
+_BLOCK_MCPS = """\
+version: 1
+admission:
+  mcps:
+    default: blocked
+  plugins:
+    default: allowed
+  skills:
+    default: allowed
+"""
+
+_VULN_GATE = (
+    _ADMIT_ALL
+    + """\
+risk_gates:
+  vulnerabilities:
+    severity_at_least: high
+"""
+)
+
+
+def _policy_file(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "policy.yaml"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def _compile(tmp_path: Path, policy_path: Path, *extra: str, target: Path | None = None):
+    args = [
+        "compile",
+        str(policy_path),
+        "--target",
+        str(tmp_path if target is None else target),
+        "--host",
+        "claude",
+        "--managed-settings-dir",
+        str(tmp_path / "managed"),
+        *extra,
+    ]
+    return CliRunner().invoke(policy_main, args)
+
+
+def _skill(root: Path, name: str) -> None:
+    directory = root / "skills" / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: d\n---\nbody\n", encoding="utf-8"
+    )
+
+
+def test_policy_compile_requires_output_unless_dry_run(tmp_path):
+    """Exit code 2, not 1: the command performs this check itself before
+    calling the compilation, so a CLI user keeps getting a `UsageError` even
+    though the compilation now raises `PolicyValidationError` for the same
+    argument combination."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL))
+
+    assert result.exit_code == 2
+    assert "Error: --output is required unless --dry-run is set" in result.output
+
+
+def test_policy_compile_fails_when_no_agent_is_installed_at_the_target(tmp_path):
+    target = tmp_path / "nowhere"
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run", target=target)
+
+    assert result.exit_code == 1
+    assert result.output == f"Error: no installed agent found at {target}\n"
+
+
+def test_policy_compile_fails_on_an_incomplete_inventory(tmp_path):
+    """A malformed manifest under the target makes `build_agent_graph` warn, and
+    an incomplete inventory would otherwise be evaluated as if the missing
+    component did not exist. No `vulnerabilities` risk gate here, so the branch
+    under test is the graph one."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text("{not json", encoding="utf-8")
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output.startswith("Error: ")
+    assert ".mcp.json" in result.output
+    assert "could not parse" in result.output
+
+
+def test_policy_compile_reports_unavailable_vulnerability_coverage(tmp_path):
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    _skill(tmp_path, "deploy")
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _VULN_GATE), "--dry-run")
+
+    assert result.exit_code == 0, result.output
+    assert "Vulnerability lookup coverage: 0/1 components queryable" in result.stdout
+    assert "vulnerability coverage unavailable: deploy" in result.stdout
+
+
+def test_vulnerability_coverage_warnings_are_not_truncated(tmp_path):
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    for name in ("a", "b", "c", "d"):
+        _skill(tmp_path, name)
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _VULN_GATE), "--dry-run")
+
+    assert result.exit_code == 0, result.output
+    for name in ("a", "b", "c", "d"):
+        assert f"vulnerability coverage unavailable: {name}" in result.stdout
+
+
+def test_policy_compile_fails_on_an_osv_load_warning(tmp_path, monkeypatch):
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text(
+        '{"mcpServers":{"gh":{"command":"npx","args":["-y","@x/gh@1.0.0"]}}}', encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "tools.policy_compile._load_osv_with_overlays",
+        lambda refs: ([], ["osv.dev federation failed: boom"], 0, {}),
+    )
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _VULN_GATE), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output == "Error: osv.dev federation failed: boom\n"
+
+
+def test_policy_compile_fails_when_the_managed_settings_directory_cannot_be_read(
+    tmp_path, monkeypatch
+):
+    """Branch 1 of `_managed_key_collisions`: the directory `stat()` failing
+    with an `OSError` that is not `FileNotFoundError`. A missing path is the
+    early return, not a failure, so the error has to be induced."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self == managed:
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output == (
+        f"Error: cannot read managed settings directory {managed}: [Errno 13] Permission denied\n"
+    )
+
+
+def test_policy_compile_fails_when_the_dropin_path_cannot_be_read(tmp_path, monkeypatch):
+    """Branch 3: the `managed-settings.d` drop-in `stat()` failing the same
+    way."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    managed = tmp_path / "managed"
+    dropins = managed / "managed-settings.d"
+    dropins.mkdir(parents=True)
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self == dropins:
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output == (
+        f"Error: cannot read managed settings drop-in path {dropins}: "
+        "[Errno 13] Permission denied\n"
+    )
+
+
+def test_policy_compile_fails_when_the_dropin_path_is_not_a_directory(tmp_path):
+    """Branch 4: the drop-in path exists but is not a directory."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    dropins = managed / "managed-settings.d"
+    dropins.write_text("not a directory", encoding="utf-8")
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output == (
+        f"Error: managed settings drop-in path is not a directory: {dropins}\n"
+    )
+
+
+def test_policy_compile_fails_when_the_dropin_glob_cannot_be_read(tmp_path, monkeypatch):
+    """Branch 5: `glob("*.json")` over the drop-in directory failing."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    dropins = tmp_path / "managed" / "managed-settings.d"
+    dropins.mkdir(parents=True)
+    real_glob = Path.glob
+
+    def flaky_glob(self, pattern, *args, **kwargs):
+        if self == dropins:
+            raise PermissionError(13, "Permission denied")
+        return real_glob(self, pattern, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", flaky_glob)
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output == (
+        f"Error: cannot read managed settings drop-in path {dropins}: "
+        "[Errno 13] Permission denied\n"
+    )
+
+
+def test_policy_compile_fails_when_a_managed_settings_file_cannot_be_parsed(tmp_path):
+    """Branch 6: a settings file that cannot be read, decoded or JSON-parsed."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    settings = managed / "managed-settings.json"
+    settings.write_text("{not json", encoding="utf-8")
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output.startswith(f"Error: cannot read managed settings file {settings}: ")
+
+
+def test_policy_compile_fails_when_a_managed_settings_file_is_not_an_object(tmp_path):
+    """Branch 7: a settings file whose top-level JSON is not an object."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    settings = managed / "managed-settings.json"
+    settings.write_text("[]", encoding="utf-8")
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _ADMIT_ALL), "--dry-run")
+
+    assert result.exit_code == 1
+    assert result.output == (
+        f"Error: managed settings file {settings} must contain a JSON object\n"
+    )
+
+
+def test_policy_compile_text_report_and_written_artifact(tmp_path):
+    """The text report, the artifact on disk and the digest over it. The
+    `--project`-omitted note is the command's own, printed to stderr after the
+    report — a programmatic caller wanting it prints its own."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".mcp.json").write_text(
+        '{"mcpServers":{"safe":{"command":"npx","args":["-y","safe-mcp"]}}}', encoding="utf-8"
+    )
+    output = tmp_path / "artifact.json"
+
+    result = _compile(tmp_path, _policy_file(tmp_path, _BLOCK_MCPS), "--output", str(output))
+
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        "Expected Claude policy:\n"
+        "{\n"
+        '  "allowManagedMcpServersOnly": true,\n'
+        '  "allowedMcpServers": [],\n'
+        '  "deniedMcpServers": [\n'
+        "    {\n"
+        '      "serverCommand": [\n'
+        '        "npx",\n'
+        '        "-y",\n'
+        '        "safe-mcp"\n'
+        "      ]\n"
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "\n"
+        "Components: 1\n"
+        "  blocked: mcp-server/npm/safe-mcp (mcps default: blocked)\n"
+        "note: project-local configuration was not scanned; pass --project to include it\n"
+    )
+    artifact = output.read_text(encoding="utf-8")
+    assert json.loads(artifact)["allowManagedMcpServersOnly"] is True
+    assert artifact.endswith("\n")
+
+
+def test_policy_compile_json_report_digest_matches_the_written_artifact(tmp_path):
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    output = tmp_path / "artifact.json"
+
+    result = _compile(
+        tmp_path,
+        _policy_file(tmp_path, _BLOCK_MCPS),
+        "--output",
+        str(output),
+        "--format",
+        "json",
+    )
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout.splitlines()[0])
+    assert report["artifact"]["written"] is True
+    assert report["artifact"]["output"] == str(output)
+    assert report["artifact"]["digest"] == hashlib.sha256(output.read_bytes()).hexdigest()
+
+
+def test_policy_compile_lets_an_artifact_write_oserror_escape(tmp_path):
+    """The one failure the domain errors deliberately do not cover.
+    `_write_artifact` translates none of `mkdir` / the temp write /
+    `Path.replace`'s `OSError`s, so it escapes the command uncaught. Wrapping it
+    in a domain error the command catches would turn a traceback into
+    `Error: ...` with exit code 1, which is a command-line behaviour change."""
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    os.chmod(readonly, 0o500)
+    try:
+        result = _compile(
+            tmp_path,
+            _policy_file(tmp_path, _BLOCK_MCPS),
+            "--output",
+            str(readonly / "artifact.json"),
+        )
+    finally:
+        os.chmod(readonly, 0o700)
+
+    assert isinstance(result.exception, OSError)
+    assert not isinstance(result.exception, click.ClickException)

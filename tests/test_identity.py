@@ -5,11 +5,20 @@ from tools.identity import (
     match_coordinate_for_bom,
     match_coordinates,
     mcp_package_source,
+    nonempty_str,
     normalize_launcher_command,
     safe_unpinned_mcp_install_source,
     strip_package_version,
     unpinned_mcp_package,
 )
+
+
+def test_nonempty_str_keeps_only_a_non_empty_string():
+    assert nonempty_str("plugin") == "plugin"
+    assert nonempty_str("") is None
+    assert nonempty_str("   ") == "   "
+    assert nonempty_str(None) is None
+    assert nonempty_str(0) is None
 
 
 def test_package_backed_mcp_graph_identity_keeps_package_coordinate_separate():
@@ -294,6 +303,18 @@ def test_mcp_package_source_extracts_launcher_specific_packages():
         "PyPI",
         "weather-mcp",
     )
+    assert mcp_package_source("uv --directory /tmp tool run weather-mcp --token secret") == (
+        "uvx",
+        "PyPI",
+        "weather-mcp",
+    )
+    assert mcp_package_source("uv --directory=/tmp tool run weather-mcp") == (
+        "uvx",
+        "PyPI",
+        "weather-mcp",
+    )
+    # `--directory` takes the next token, so `tool` is a directory name.
+    assert mcp_package_source("uv --directory tool run python") is None
 
 
 def test_safe_unpinned_install_source_uses_install_source():

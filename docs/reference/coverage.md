@@ -37,6 +37,9 @@ the other source, and never set conservatively because a kind is new: a
 | `claude-code` | `complete` | `complete` |
 | `cursor` | `partial` | `partial` |
 | `codex` | `complete` | `complete` |
+| `devin` | `partial` | `partial` |
+| `pi` | `partial` | `partial` |
+| `opencode` | `partial` | `partial` |
 
 Cursor is `partial` at both sources, for different reasons per source:
 installed composition is blind to plugin enable state (a server-side call),
@@ -67,14 +70,98 @@ declare `mcpServers` and `hooks`, were explicitly not loaded in V0, and are now
 composed. Without that, an MDM-managed endpoint's composition was reported as
 complete while missing components it genuinely had.
 
-Cursor is the one kind still `partial`, and that is the rule doing its job: its
-third-party extensibility flag lives in an editor state database rather than a
-file, so a scan cannot determine whether the `.claude/*` and `.codex/*` skills
-it reports are actually loaded. That gap does not close by parsing.
+Cursor is `partial`, and that is the rule doing its job: its third-party
+extensibility flag lives in an editor state database rather than a file, so a
+scan cannot determine whether the `.claude/*` and `.codex/*` skills it reports
+are actually loaded. That gap does not close by parsing.
+
+Devin CLI is `partial` at both sources, for different reasons per source
+([ADR-0070](../adrs/0070-devin-cli-agent-kind.md)). Installed: managed org and
+personal plugins arrive from Devin's service and are visible only where cached,
+and an ACP client can register MCP servers that appear in no file. Declared: a
+repository cannot see the user's `read_config_from`, so whether the imported
+`.claude/*`, `.cursor/*`, `.windsurf/*` and `.github/skills` load is unknown;
+a project-level switch that names an import is honoured. See
+[`docs/specs/devin-cli-agent-kind.md`](../specs/devin-cli-agent-kind.md).
+
+Pi is `partial` at both sources for one shared reason
+([ADR-0081](../adrs/0081-pi-agent-kind.md)). An extension is ordinary Pi
+configuration, and it can register MCP servers and add skill and prompt paths
+at run time, which no file records. A scan also records a gap for a package
+whose contents it cannot read: one not installed yet, one under the global npm
+root, or, in a repository, any npm or git package. See
+[`docs/specs/pi-agent-kind.md`](../specs/pi-agent-kind.md).
+
+OpenCode is `partial` at both sources
+([ADR-0083](../adrs/0083-opencode-agent-kind.md)). At both, a plugin is code:
+its `config` hook receives the merged configuration and its `tool` hook adds
+tools, and no file records what it adds. Installed also misses MCP servers
+registered at run time, remote configuration, and the process environment
+that OpenCode runs in. See
+[`docs/specs/opencode-agent-kind.md`](../specs/opencode-agent-kind.md).
+
+## Coverage by agent kind
+
+What each kind reads, what posture it reports, and where it stops. Use this to
+see what is and is not covered, kind by kind. The per-kind specs remain the
+authority for every cell.
+
+Cell markers:
+
+- **†** marks a root Cursor reads only behind its extensibility flag.
+- **‡** marks an import Devin CLI reads only while its `read_config_from`
+  switch for that tool is on (the default).
+- **—** means the kind has no such surface.
+
+### Composition
+
+| | `claude-code` | `codex` | `cursor` | `devin` | `pi` | `opencode` |
+|---|---|---|---|---|---|---|
+| Config root | `--config-dir`, else `$CLAUDE_CONFIG_DIR`, else `~/.claude` | `--config-dir`, else `$CODEX_HOME`, else `~/.codex` | `~/.cursor` | `$XDG_CONFIG_HOME/devin`, else `~/.config/devin` | `$PI_CODING_AGENT_DIR`, else `~/.pi/agent` | `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` |
+| `--config-dir` | Accepted | Accepted; `.agents` moves with it (ADR-0059) | Refused (ADR-0054) | Refused (ADR-0071) | Refused (ADR-0081) | Refused (ADR-0083) |
+| Coverage, declared / installed | `complete` / `complete` | `complete` / `complete` | `partial` / `partial` | `partial` / `partial` | `partial` / `partial` | `partial` / `partial` |
+| What keeps it from `complete` | — | — | Plugin enable state and runtime MCP registration (installed); the extensibility flag (both) | Managed plugins and runtime MCP registration (installed); `read_config_from` (declared) | Servers and skills an extension registers at run time (both) | Plugin code (both); runtime MCP registration, remote configuration and the process environment (installed) |
+| MCP servers | `.mcp.json`, `mcp.json`, `claude_desktop_config.json`, settings `mcpServers`, managed settings | `config.toml` `[mcp_servers]`: user, project, profiles | `.cursor/mcp.json`, `~/.cursor/mcp.json` | `mcp_config.json`: user, project, project-local, merged by name; legacy `config.json` `mcpServers`; Claude Code‡ (`.mcp.json`, settings, `~/.claude.json`, `~/.claude/mcp_servers.json`), Cursor‡ and Windsurf‡ (stable channel) files, each its own occurrence | `<agent>/mcp.json`; `.pi/mcp.json` for a trusted project, merged by name | `mcp` in `opencode.json(c)`, `.opencode/opencode.json(c)`, the global `config.json`, `opencode.json(c)`, and the managed directory, merged by name with `enabled` stated |
+| Skills | `.claude/skills/`, plugin skills | `<root>/skills/`, `.codex/skills/`, `.agents/skills/`, `$HOME/.agents/skills/` | `.cursor/skills/`, `.agents/skills/`, `.claude/skills/`†, `.codex/skills/`† | `.devin/skills/`, `.cognition/skills/`, `.agents/skills/`, `<config>/skills/`, `$XDG_CONFIG_HOME/cognition/skills/`, `$HOME/.agents/skills/`; `.claude/skills/`‡, `.windsurf/skills/`‡, `.github/skills/`‡, `~/.codeium/windsurf/skills/`‡, `~/.copilot/skills/`‡ | `<agent>/skills/`, `.pi/skills/`, `.agents/skills/` up to the repository root, `$HOME/.agents/skills/`, settings entries, package skills | `{skill,skills}/` in `<config>`, `.opencode/` and `~/.opencode/`; `.claude/skills/` and `.agents/skills/` in the project and home; `skills.paths`; all recursive |
+| Subagents | `.claude/agents/*.md` | `<root>/agents/*.toml`, `[agents.*] config_file` | `.cursor/agents/`, `.claude/agents/`† | `.devin/agents/`, `.agents/agents/`, `<config>/agents/` | — | `agent`, `mode`; `{agent,agents}/**/*.md`, `{mode,modes}/*.md` in each configuration directory |
+| Commands | `.claude/commands/*.md` | — | `.cursor/commands/`, `.claude/commands/`† | `.claude/commands/`‡, loaded as skills | Prompt templates: `<agent>/prompts/`, `.pi/prompts/`, settings entries, package prompts | `command`; `{command,commands}/**/*.md` in each configuration directory |
+| Plugins | `installed_plugins.json`; `.claude-plugin` | `plugins/cache/`; two manifests | `plugins/local/`, `plugins/cache/`; two manifests, presence-only | Store under `$XDG_DATA_HOME/devin/cli/plugins/`, presence-only from `lock.json`; three manifests in a repo | Settings packages: npm with the installed version, git with the checked-out commit, local; and extensions (ADR-0082) | npm specs in `plugin`, versioned from `$XDG_CACHE_HOME/opencode/packages/` (ADR-0084); local `{plugin,plugins}/*.{ts,js}` |
+| Hooks | settings `hooks`, plugin `hooks/hooks.json`, managed settings | `hooks.json`, `.codex/hooks.json`, plugin hooks | Plugin hooks | `.devin/hooks.v1.json`, config `hooks`, Claude Code settings `hooks`‡, plugin `hooks.json` in a repo | — | — (a plugin runs hooks as code) |
+| Reads another runtime's files | No | `.agents/skills/` only (shared convention) | Claude Code and Codex, behind the extensibility flag | Claude Code, Cursor, Windsurf, Copilot, behind `read_config_from`; OpenCode and Zed deferred | `.agents/skills/` only (shared convention) | `.claude/skills/` and `.agents/skills/` |
+| Declared evidence includes `.agents/skills/` (ADR-0058) | No | Yes | Yes | Yes, and `.agents/agents/` (ADR-0072) | Yes | Yes |
+
+### Posture
+
+| Rule (`openaca-posture-…`) | `claude-code` | `codex` | `cursor` | `devin` | `pi` | `opencode` |
+|---|---|---|---|---|---|---|
+| `insecure-transport` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `mcp-header-credential` | Yes | Yes | Yes | Yes; a path-shaped `${file:…}` reads as a reference | Yes; a bare `$NAME` and a leading `!` read as references | Yes; `{env:…}` and `{file:…}` read as references |
+| `mutable-install-reference` | Yes | Yes | Yes | Yes | Yes; `npm:` and git package declarations too | Yes, for MCP servers |
+| `skill-executable-tool` | Yes | Yes | Yes | Yes; `exec` counts as executable | Yes | — (OpenCode ignores `allowed-tools`, ADR-0085) |
+| `mcp-auto-approve` | Yes: `autoApprove` on a server entry | — | Yes: `permissions.json` | Yes: `permissions` `mcp__…` allows, merged across levels (ADR-0073) | — | — (OpenCode allows every tool by default, ADR-0085) |
+| `command-policy-allow` | — | Yes: `rules/*.rules` | — | Yes: `permissions` `Exec(…)` and `exec` allows, merged across levels (ADR-0073) | — | — (ADR-0085) |
+| `project-trust` | — | Yes: `[projects.*] trust_level` | — | — | Yes: `trust.json` | — |
+| `api-endpoint-override` | Yes | — | — | — | — | — |
+
+### Not covered, for any kind
+
+- **Instruction files**: `CLAUDE.md`, `AGENTS.md`, rules directories. They are
+  instructions, not components.
+- **Components a server delivers at run time and never writes to a file the
+  scan reads**: Cursor's team configuration, MCP servers an editor registers
+  over a protocol, Devin's managed plugins where uncached, and OpenCode's
+  remote configuration and run-time MCP servers.
+- **Components a Pi extension registers in code**: MCP servers from
+  `pi.registerMcpServer()`, and skill and prompt paths from
+  `resources_discover`.
+- **Windsurf as its own kind.** Its files appear only where a registered kind
+  imports them.
+
+## Tiers
 
 | Tier | What it reads | V0 status |
 |---|---|---|
-| **1. Declarative manifests** (host-specific) | `.claude/settings.json`, `.claude-plugin/plugin.json`, `mcp.json`, `.mcp.json`, `claude_desktop_config.json`, `installed_plugins.json` in endpoint mode, `SKILL.md`, `hooks/hooks.json`, `.claude/commands/*.md`, `.claude/agents/*.md` | V0 |
+| **1. Declarative manifests** (host-specific) | Host config, plugin manifests, MCP config, skills, hooks, commands, and subagents for each registered kind. See the coverage-by-kind table. | V0 |
 | **2. Dependency manifests** (universal) | `package.json`, `pyproject.toml`, lockfiles inside active plugins | V0 |
 | **3. SDK-aware code extraction** (host-specific SAST-like) | inline SDK configuration such as `query({ mcpServers: ... })` or `Agent(tools=[...])` | V1 |
 | **4. Runtime observation** | live tool invocations or runtime attestation | Not implemented in the OSS scanner today |
@@ -92,9 +179,9 @@ them with a general-purpose SCA scanner.
 
 ## Supported manifests
 
-The table below is Claude Code's manifest set. Cursor is a second, separately
-scoped agent kind — see `docs/specs/cursor-agent-kind.md` for the manifests it
-reads.
+The [coverage by agent kind](#coverage-by-agent-kind) table lists the files
+each registered kind reads. The table below maps Claude Code manifests to the
+identifiers OpenACA emits.
 
 | Manifest | Detects | Identifier emitted |
 |---|---|---|

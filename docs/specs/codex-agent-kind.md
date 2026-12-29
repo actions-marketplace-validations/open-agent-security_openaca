@@ -1,5 +1,25 @@
 # Codex Agent Kind — Surface Audit
 
+## Connected app declarations
+
+Read the manifest's `apps` file as a plugin-owned component source.
+Validate each app reference by its native app ID.
+Join app IDs to schema-4 records in `cache/codex_apps_tools` for exact runtime namespaces.
+Do not derive namespaces from reference aliases or display names.
+Keep missing or malformed namespace evidence visible as composition gaps.
+Represent connected apps as plugin-owned MCP components with the `codex-app` transport.
+Do not invent a command or service URL for them.
+
+The native `.codex-remote-plugin-install.json` record identifies a remotely materialized plugin.
+Validate its schema and remote plugin ID before using its native cache namespace.
+A cache directory alone still grants no marketplace identity.
+An absent enable record does not establish active status in a specific account.
+Inventory a remotely materialized plugin as potentially active, as with other declared marketplaces.
+An explicit local disable remains effective.
+
+Native evidence includes the [app reference contract](https://learn.chatgpt.com/docs/enterprise/plugin-management),
+the observed remote installation record, and the local schema-4 tool cache.
+
 Companion to [ADR-0055](../adrs/0055-codex-agent-kind.md) (register the kind,
 emit enable state, scope), [ADR-0056](../adrs/0056-codex-root-override.md)
 (`$CODEX_HOME` and `--config-dir`), and
@@ -126,8 +146,9 @@ hand-edit a config into an invalid state.
   wrong agent.
 - A wrong `bom-ref`, identity, or coverage verdict — those flow into advisory
   matching and cross-machine correlation.
-- Anything that leaks a host path or unrelated inventory across the upload
-  boundary.
+
+Local output names host paths on purpose. ADR-0063 removed the hosted-service
+client, so there is no upload boundary to leak across.
 
 ### Out of scope for now, deliberately
 
@@ -172,33 +193,23 @@ parsers, **Scope** is about this change.
 | Marketplaces | `known_marketplaces.json` | `[marketplaces.<name>]` + `source_type`, `last_revision` | Same model, TOML | **In** |
 | Plugin hooks | `hooks/hooks.json` | same envelope, **same PascalCase events** | Parser as-is | **In** |
 | Standalone hooks | not a repo-mode surface | `$CODEX_HOME/hooks.json` (user), `<project>/.codex/hooks.json` (project) | Parser as-is | **In** |
-| Approval policy | settings `permissions` | `~/.codex/rules/*.rules` — a **DSL**, not JSON | **New — posture** | **In** (posture, scan only — see below) |
-| Project trust | none | `[projects."<path>"] trust_level` | New — posture | **In** (posture, scan only — see below) |
+| Approval policy | settings `permissions` | `~/.codex/rules/*.rules` — a **DSL**, not JSON | **New — posture** | **In** (posture, endpoint scan only) |
+| Project trust | none | `[projects."<path>"] trust_level` | New — posture | **In** (posture, endpoint scan only) |
 | Commands | `.claude/commands/` | `<root>/prompts/*.md`, invoked as `/prompts:<name>` | — | Deferred — see [Deliberately out of the first pass](#deliberately-out-of-the-first-pass) |
 | Instruction files | `CLAUDE.md` (not read) | `AGENTS.md` (55 refs, heavily read) | — | **Out** — not configuration |
 | Managed config | none | `managed_config.toml` | — | Deferred (schedule) |
 
-### Approval posture is scanned, not uploaded
+### Approval posture is a local scan finding
 
-Both approval rules are **in scope and fully implemented**: they parse, they
-fire, and `openaca scan endpoint --kind codex --include-posture` reports every
-one of them. What they do not do yet is reach OpenACA Cloud. They are held back
-at the upload boundary by `_UPLOAD_DEFERRED_RULES`
-(`tools/remote/collector.py`), and the hosted side tracks re-enabling them in
-[openaca-fleet#72](https://github.com/open-agent-security/openaca-fleet/issues/72).
+Both approval rules are in scope and implemented. They parse and they fire.
+`openaca scan endpoint --kind codex --include-posture` reports every finding.
 
-The reason is a hosted-side storage shape, not a gap here. Both rules describe
-an **approval** rather than a component — a shell prefix Codex may run
-unattended, a directory whose contents it trusts — so neither carries a
-`bom_ref` to attach a finding to. The upload schema rejects a
-`component`-scoped finding that names no component, and the request is atomic,
-so 21 such findings cost the agent's entire BOM: an endpoint that composed 91
-components uploaded none at all. Holding them back is what let Codex inventory
-land while the hosted side grows somewhere to put an approval.
+These rules describe an approval. They do not describe a component. A shell
+prefix that Codex may run without approval has no `bom_ref`. A directory that
+Codex trusts has no `bom_ref`. The scan still reports both findings.
 
-Re-enabling is deleting one frozenset. Until then, treat a Codex agent showing
-far fewer findings in the Cloud console than in a local scan as expected rather
-than as a bug — the difference is exactly these two rules.
+OpenACA does not upload scan results. ADR-0063 removed the hosted-service
+client. That removal also removed the filter that held these two rules back.
 
 Four corrections against the assumption that a third kind resembles the second:
 
@@ -241,7 +252,7 @@ and be complete — which is what makes `--config-dir` honest here.
 | `scan endpoint` | every registered kind, each at its own default root |
 | `scan endpoint --kind codex` | Codex only, at `$CODEX_HOME` or `~/.codex` |
 | `scan endpoint --config-dir DIR --kind codex` | Codex only, rooted at `DIR` |
-| `scan endpoint --config-dir DIR` | rejected — ambiguous with three kinds registered |
+| `scan endpoint --config-dir DIR` | rejected. The flag is ambiguous when more than one kind is registered |
 
 Repo mode takes no `--kind`: a repository declares whatever it declares, and
 discovery decides.
@@ -306,7 +317,7 @@ Present on disk, deliberately not inventoried.
 
 | Path | Why |
 |---|---|
-| `<root>/skills/.system/` | Vendor built-ins, marked by a `.codex-system-skills.marker` file. A **sibling** of `skills/`, not a variant spelling. Excluded structurally by the marker, not by a name list |
+| `<root>/skills/.system/` | Vendor built-ins, marked by a `.codex-system-skills.marker` file. A **sibling** of `skills/`, not a variant spelling. Excluded structurally by the marker, not by a name list. Their names are listed on the BOM root as `openaca:builtin_skills` instead (ADR-0076) |
 | `<root>/sessions/`, `logs_*.sqlite`, `dictation-history/` | Session and telemetry state; declares nothing |
 | `<root>/packages/standalone/` | Codex's own runtime install, not user composition |
 
@@ -656,3 +667,8 @@ Permanently excluded, not deferred.
 - **Desktop-only feature state** — `computer-use/`, `visualizations/`, `pets/`.
   None declares a component.
 - **`auth.json` and credentials** — never read, never inventoried, never emitted.
+
+Registered app IDs include `plugin_asdk_app_*` in the documented custom-MCP plugin flow.
+Read the [current packaging documentation](https://developers.openai.com/plugins/build/plugins#create-and-test-a-plugin-locally-with-an-mcp-server).
+Treat app IDs and remote installation IDs as separate fields.
+Join each app ID to the tool cache by exact equality, without removing prefixes.

@@ -251,8 +251,7 @@ def load_config(path: Path) -> CodexConfig:
             )
 
     # Malformed input (e.g. `hooks = "bad"`) is preserved rather than coerced to
-    # `{}`: both callers (`graph_build._add_codex_declared_config_hooks`,
-    # `_seed_codex_hooks_from_layer`) already gate on `if not config.hooks`
+    # `{}`: `graph_build._add_codex_config_hooks` gates on `if not config.hooks`
     # before handing this value to `hooks_json.parse_settings_hooks(...,
     # strict=True)`, which raises on a non-dict shape so the caller's
     # `record_gap` sees it. Coercing here (as `mcp_servers` used to, before
@@ -277,7 +276,13 @@ def load_config(path: Path) -> CodexConfig:
     # be preserved raw so a downstream `strict=True` parse would reject it, but
     # that only worked for TRUTHY malformed values — `hooks = []` passed the
     # callers' `if not config.hooks` gate and was never validated at all.
-    hooks = _table(data, "hooks", malformed)
+    # Codex stores per-definition trust and disablement beside events in
+    # `hooks.state`. These records are metadata, not hook declarations.
+    hooks = {
+        event: entries
+        for event, entries in _table(data, "hooks", malformed).items()
+        if event != "state"
+    }
 
     return CodexConfig(
         malformed=tuple(malformed),

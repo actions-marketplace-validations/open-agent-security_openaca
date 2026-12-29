@@ -6,6 +6,8 @@ Two input shapes wrap the same inner format:
   `{"description": "...", "hooks": {<EventName>: [<entry>, ...]}}`
 - **Settings format** inside a `settings.json` (any scope):
   `{<EventName>: [<entry>, ...]}` (the value of the `hooks` key)
+- **Whole-file format**, Devin CLI's `.devin/hooks.v1.json`: the same event
+  map, but as the entire file rather than under a `hooks` key
 
 Each array entry is a matcher group, `{"matcher": "..."?, "hooks": [<handler>, ...]}`;
 a handler is `{"type": "command"|"prompt", "command": "...", ...}`. A group with
@@ -28,43 +30,21 @@ from pathlib import Path
 from typing import Optional
 
 from tools.component_ref import ComponentRef
+from tools.parsers import jsonc
 
 
-def parse_plugin_hooks(
-    hooks_json_path: Path, plugin_name: str, *, strict: bool = False
-) -> list[ComponentRef]:
+def parse_plugin_hooks(hooks_json_path: Path, *, strict: bool = False) -> list[ComponentRef]:
     """Walk a plugin's `hooks/hooks.json` file.
 
     Returns [] for any read/parse error or shape violation (non-object root,
-    missing or non-object `hooks` key). Identity uses the plugin name.
+    missing or non-object `hooks` key). Hook identity is the payload hash.
     """
-    try:
-        raw = hooks_json_path.read_text()
-    except (OSError, UnicodeDecodeError):
-        if strict:
-            raise
-        return []
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        if strict:
-            raise
-        return []
-    if not isinstance(data, dict):
-        if strict:
-            raise ValueError("plugin hooks file must contain an object")
-        return []
-    hooks_block = data.get("hooks")
-    if not isinstance(hooks_block, dict):
-        if strict:
-            raise ValueError("plugin hooks file hooks must be an object")
-        return []
-    if strict:
-        _validate_hook_events(hooks_block, "plugin hook")
-    return _walk_events(
-        hooks_block,
-        source_manifest=str(hooks_json_path),
+    return _parse_enveloped_hooks(
+        hooks_json_path,
+        strict=strict,
         scope=None,
+        file_label="plugin hooks file",
+        event_label="plugin hook",
     )
 
 
@@ -79,8 +59,30 @@ def parse_standalone_hooks(
     point is new; `scope` is carried onto each ref the same way
     `parse_settings_hooks` carries it.
     """
+    return _parse_enveloped_hooks(
+        hooks_json_path,
+        strict=strict,
+        scope=scope,
+        file_label="hooks file",
+        event_label="hook",
+    )
+
+
+def _parse_enveloped_hooks(
+    path: Path,
+    *,
+    strict: bool,
+    scope: Optional[str],
+    file_label: str,
+    event_label: str,
+) -> list[ComponentRef]:
+    """Read a hooks file whose event map sits under a `hooks` key.
+
+    Plugin `hooks/hooks.json` and a standalone `hooks.json` share this
+    envelope. `file_label` and `event_label` are the words strict errors use.
+    """
     try:
-        raw = hooks_json_path.read_text()
+        raw = path.read_text()
     except (OSError, UnicodeDecodeError):
         if strict:
             raise
@@ -93,20 +95,51 @@ def parse_standalone_hooks(
         return []
     if not isinstance(data, dict):
         if strict:
-            raise ValueError("hooks file must contain an object")
+            raise ValueError(f"{file_label} must contain an object")
         return []
     hooks_block = data.get("hooks")
     if not isinstance(hooks_block, dict):
         if strict:
-            raise ValueError("hooks file hooks must be an object")
+            raise ValueError(f"{file_label} hooks must be an object")
         return []
     if strict:
-        _validate_hook_events(hooks_block, "hook")
-    return _walk_events(hooks_block, source_manifest=str(hooks_json_path), scope=scope)
+        _validate_hook_events(hooks_block, event_label)
+    return _walk_events(hooks_block, source_manifest=str(path), scope=scope)
+
+
+def parse_whole_file_hooks(
+    hooks_path: Path, *, scope: Optional[str] = None, strict: bool = False
+) -> list[ComponentRef]:
+    """Walk a hooks file whose envelope is the whole file.
+
+    Devin CLI's `.devin/hooks.v1.json` holds the event map at its root, with
+    Claude Code's event vocabulary and matcher groups, so only the entry point
+    differs from `parse_standalone_hooks`. Read as JSON with comments, the
+    format of every Devin configuration file. A Claude-style `{"hooks": {...}}`
+    wrapper is not this format: its `hooks` key is not an event array, so
+    strict mode rejects it rather than reading a different file's shape.
+    """
+    try:
+        data = jsonc.load_path(hooks_path)
+    except (OSError, UnicodeDecodeError, ValueError):
+        if strict:
+            raise
+        return []
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError("hooks file must contain an object")
+        return []
+    if strict:
+        _validate_hook_events(data, "hook")
+    return _walk_events(data, source_manifest=str(hooks_path), scope=scope, locator_prefix="$")
 
 
 def parse_plugin_hooks_inline(
-    hooks_block: dict, plugin_name: str, source_manifest: str, *, strict: bool = False
+    hooks_block: dict,
+    source_manifest: str,
+    *,
+    strict: bool = False,
+    locator_prefix: str = "$.hooks",
 ) -> list[ComponentRef]:
     """Walk a plugin.json's inline `hooks` key.
 
@@ -124,6 +157,7 @@ def parse_plugin_hooks_inline(
         hooks_block,
         source_manifest=source_manifest,
         scope=None,
+        locator_prefix=locator_prefix,
     )
 
 
@@ -175,6 +209,7 @@ def _walk_events(
     hooks_block: dict,
     source_manifest: str,
     scope: Optional[str],
+    locator_prefix: str = "$.hooks",
 ) -> list[ComponentRef]:
     """Each event's array holds matcher groups, not handlers directly:
     `{"matcher": "...", "hooks": [<handler>, ...]}` (verified against
@@ -206,7 +241,7 @@ def _walk_events(
                             matcher=matcher,
                             scope=scope,
                             source_manifest=source_manifest,
-                            source_locator=f"$.hooks.{event}[{group_index}].hooks[{index}]",
+                            source_locator=f"{locator_prefix}.{event}[{group_index}].hooks[{index}]",
                         )
                     )
             else:
@@ -218,7 +253,7 @@ def _walk_events(
                         matcher=matcher,
                         scope=scope,
                         source_manifest=source_manifest,
-                        source_locator=f"$.hooks.{event}[{group_index}]",
+                        source_locator=f"{locator_prefix}.{event}[{group_index}]",
                     )
                 )
     return refs

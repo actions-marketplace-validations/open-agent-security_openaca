@@ -10,8 +10,13 @@ from typing import Any
 import click
 from jsonschema import Draft202012Validator
 
-from tools.agent_kinds import REGISTRY
-from tools.bom import AGENT_ROOT_PREFIX, OPENACA_BOM_SCHEMA_VERSION
+from tools.agent_kinds import COMPOSITION_SOURCES, REGISTRY
+from tools.bom import (
+    AGENT_ROOT_PREFIX,
+    AGENT_ROOTED_SCHEMA_VERSIONS,
+    OPENACA_BOM_SCHEMA_VERSION,
+    _properties_by_name,
+)
 from tools.capability import COVERAGE_LEVELS, Capability
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,7 +33,6 @@ _COMPONENT_TYPES = {
     "skill",
 }
 _SCOPES = {"agent-component", "agent-dependency", "software-dependency"}
-_COMPOSITION_SOURCES = {"installed", "declared"}
 
 
 def load_schema() -> dict[str, Any]:
@@ -144,11 +148,18 @@ def check_agent_metadata(doc: dict[str, Any]) -> list[str]:
         )
 
     source = props.get("openaca:composition_source")
-    if source not in _COMPOSITION_SOURCES:
+    if source not in COMPOSITION_SOURCES:
         errors.append(
             "metadata.component: openaca:composition_source must be one of "
-            f"{sorted(_COMPOSITION_SOURCES)}, got {source!r}"
+            f"{sorted(COMPOSITION_SOURCES)}, got {source!r}"
         )
+
+    for name in ("openaca:builtin_agents", "openaca:builtin_skills"):
+        if name in props and not _is_unique_names(props[name]):
+            errors.append(
+                f"metadata.component: {name} must be a JSON array of unique non-empty "
+                f"strings, got {props[name]!r}"
+            )
 
     if agent_kind:
         agent_id = props.get("openaca:agent_id")
@@ -177,8 +188,20 @@ def check_agent_metadata(doc: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _is_unique_names(value: object) -> bool:
+    try:
+        names = json.loads(value) if isinstance(value, str) else None
+    except json.JSONDecodeError:
+        return False
+    return (
+        isinstance(names, list)
+        and all(isinstance(n, str) and n for n in names)
+        and len(set(names)) == len(names)
+    )
+
+
 def _check_agent_root_required(doc: dict[str, Any], *, schema_version: str | None) -> list[str]:
-    """The agent-rooted shape and schema `0.5` imply each other (ADR-0044,
+    """The agent-rooted shape and schema `0.5` or later imply each other (ADR-0044,
     ADR-0045): `check_agent_metadata` only fires once `metadata.component`
     already has a `root/`-prefixed bom-ref, so it has no opinion on a `0.5`
     document that is missing one entirely, and nothing elsewhere checks the
@@ -190,12 +213,14 @@ def _check_agent_root_required(doc: dict[str, Any], *, schema_version: str | Non
     component = metadata.get("component") if isinstance(metadata, dict) else None
     bom_ref = component.get("bom-ref") if isinstance(component, dict) else None
     is_agent_rooted = isinstance(bom_ref, str) and bom_ref.startswith(AGENT_ROOT_PREFIX)
-    if schema_version == OPENACA_BOM_SCHEMA_VERSION and not is_agent_rooted:
+    if schema_version in AGENT_ROOTED_SCHEMA_VERSIONS and not is_agent_rooted:
         return [
             f"metadata.component with a {AGENT_ROOT_PREFIX!r}-prefixed bom-ref is required "
-            f"when openaca:schema_version is {OPENACA_BOM_SCHEMA_VERSION!r}"
+            f"when openaca:schema_version is {schema_version!r}"
         ]
-    is_other_version = schema_version is not None and schema_version != OPENACA_BOM_SCHEMA_VERSION
+    is_other_version = (
+        schema_version is not None and schema_version not in AGENT_ROOTED_SCHEMA_VERSIONS
+    )
     if is_other_version and is_agent_rooted:
         return [
             f"metadata.component with a {AGENT_ROOT_PREFIX!r}-prefixed bom-ref requires "
@@ -293,18 +318,6 @@ def _check_capability_descriptors(props: dict[str, str], index: int) -> list[str
                 f"components[{index}]: openaca:capabilities[{entry_index}] is invalid: {exc}"
             )
     return errors
-
-
-def _properties_by_name(component: dict[str, Any]) -> dict[str, str]:
-    props: dict[str, str] = {}
-    for prop in component.get("properties") or []:
-        if not isinstance(prop, dict):
-            continue
-        name = prop.get("name")
-        value = prop.get("value")
-        if isinstance(name, str) and isinstance(value, str):
-            props[name] = value
-    return props
 
 
 @click.command(name="lint")

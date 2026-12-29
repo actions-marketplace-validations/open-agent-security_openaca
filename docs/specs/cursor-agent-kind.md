@@ -143,8 +143,8 @@ section is that consequence, stated as the CLI contract.
 
 ### Where a kind is selected
 
-`--kind` is a knob on the endpoint commands — `scan endpoint`, `bom endpoint`,
-`remote sync endpoint` — and on no others.
+`--kind` is a knob on the endpoint commands `scan endpoint` and `bom endpoint`.
+It is a knob on no other command.
 
 Repo mode has no kind selector. It fans out over every registered kind, so a
 repository whose only Cursor-owned evidence is `.agents/skills/` yields a Cursor
@@ -220,9 +220,8 @@ follow from this spec rather than from the invocation:
 - **Per-agent BOM output is named by kind**, so a Cursor document lands beside a
   Claude Code one rather than overwriting it. Cursor is a singleton kind, so its
   agent reference carries no agent-id segment.
-- **A dry-run remote sync reflects kind selection identically to a scan.** The
-  rules above are one contract across all three endpoint commands, not three
-  similar ones.
+- **Kind selection matches across endpoint commands.** The rules above are one
+  contract for `scan endpoint` and `bom endpoint`.
 
 ### What the CLI cannot express
 
@@ -320,7 +319,8 @@ Two, both cheap enough that skipping them buys nothing.
 ~/.cursor/skills-cursor... managed automatically by the system."* It is a
 **sibling** of `skills/`, not a variant spelling, and it is commonly populated
 while the user root is empty. Inventorying it reports a couple of dozen vendor
-skills as user composition on every Cursor endpoint scanned.
+skills as user composition on every Cursor endpoint scanned. Their names are
+listed on the BOM root as `openaca:builtin_skills` instead (ADR-0076).
 
 A plugin bundle **without its `.cache-complete` sentinel** is not inventoried.
 Cursor treats such a directory as a cache miss and reinstalls rather than loading
@@ -386,6 +386,8 @@ from how Cursor treats its own surfaces:
 `agents/`, `hooks/hooks.json`, `commands/`, `rules/`, a root `SKILL.md`, and a
 root `.mcp.json` **or** `mcp.json`. A manifest field **replaces** discovery for
 that type — `"skills": "./custom-skills"` means `skills/` is not also scanned. A
+`"skills": []` field loads no skills. A list entry that names no directory is
+skipped, and the other entries still load (Cursor CLI `2026.10.22-27dcf5f`). A
 manifest-less bundle is discovered entirely this way, which is common enough that
 treating the manifest as required would drop real plugins *(docs disagree — they
 call the manifest required)*.
@@ -611,12 +613,12 @@ the normalizer must learn the foreign root's label, or the path falls through to
 an absolute path that is machine-specific and leaks a home directory into a
 `bom-ref`.
 
-Cross-reads are **composition, never evidence.** A tree containing only
-`.claude/agents/` declares a Claude Code agent, not a Cursor one; treating a
-compat-read path as evidence would emit a phantom near-empty Cursor BOM for every
-Claude-only repository. `.agents/skills/` is the exception and *is* evidence,
-because Cursor is currently the only registered kind that reads it — a claim to
-revisit if a Codex kind lands.
+Cross-reads are **composition, never evidence.** A tree that contains only
+`.claude/agents/` declares a Claude Code agent. Treating a compat-read path as
+evidence emits a Cursor BOM for a Claude-only repository. `.agents/skills/` is
+evidence for every registered kind that reads it (ADR-0058). Cursor, Codex, and
+Devin CLI read that directory. A repository that contains only `.agents/skills/`
+declares each of those agents.
 
 ## Posture derives from composition
 

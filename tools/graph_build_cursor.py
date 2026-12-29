@@ -25,11 +25,12 @@ already fully `RepoSurface`-parameterized and needs no Cursor-specific code.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 from tools import cursor_commands, cursor_subagents
-from tools.component_ref import ComponentRef
+from tools.component_ref import ComponentRef, component_path_leaf_name
 from tools.graph import Graph, Node
 from tools.graph_build import (
     add_child,
@@ -43,16 +44,24 @@ from tools.graph_build import (
     ignore_context,
     is_ignored_under,
     make_normalizer,
+    matches_nested_skill_dir,
     occurrence_key,
     plugin_manifest_path,
+    plugin_root_for_manifest,
     resolve_plugin_format,
     safe_parse,
     same_path,
 )
-from tools.parsers import agent_plugins, mcp_json
+from tools.parsers import agent_plugins, devin_config, mcp_json
 from tools.parsers.claude_plugin_root import resolve_within
 from tools.parsers.gitignore import iter_unignored_files, load_gitignore_spec
-from tools.repo_surface import AGENT_PLUGINS_FORMAT, CURSOR_SURFACE, RepoSurface
+from tools.repo_surface import (
+    AGENT_PLUGINS_FORMAT,
+    AGENT_PLUGINS_FORMATS,
+    CURSOR_SURFACE,
+    PluginFormat,
+    RepoSurface,
+)
 
 # Cache bundles are gated on this zero-byte sentinel, Cursor's own cache-reuse
 # check (docs/specs/cursor-agent-kind.md "Exclusions"): a directory without it
@@ -370,15 +379,6 @@ def _add_installed_skills(
             add_skill_node(graph, parent, path.parent, normalize=normalize)
 
 
-def _mcp_server_name(ref: ComponentRef) -> str | None:
-    component_path = (ref.extra or {}).get("component_path")
-    if isinstance(component_path, list) and component_path:
-        last = component_path[-1]
-        if isinstance(last, dict) and isinstance(last.get("name"), str):
-            return last["name"]
-    return None
-
-
 def _add_installed_mcps(
     graph: Graph, parent: Node, config_root: Path, project_root: Path | None, normalize
 ) -> None:
@@ -401,7 +401,7 @@ def _add_installed_mcps(
         for ref in safe_parse(graph, mcp_json.parse, mcp_path):
             if component_type_of(ref) != "mcp_server":
                 continue
-            name = _mcp_server_name(ref)
+            name = component_path_leaf_name(ref)
             if name is not None:
                 entries[name] = ref
     for name in sorted(entries):
@@ -623,7 +623,6 @@ def _descend_cursor_declared(
         directory,
         normalize,
         exclude_under=realized_roots,
-        include_gitignored=include_gitignored,
         root_dir=root_dir,
         root_spec=root_spec,
     )
@@ -633,7 +632,6 @@ def _descend_cursor_declared(
         directory,
         normalize,
         exclude_under=realized_roots,
-        include_gitignored=include_gitignored,
         root_dir=root_dir,
         root_spec=root_spec,
     )
@@ -643,7 +641,6 @@ def _descend_cursor_declared(
         directory,
         normalize,
         exclude_under=realized_roots,
-        include_gitignored=include_gitignored,
         root_dir=root_dir,
         root_spec=root_spec,
         realized_plugin_commands=realized_plugin_commands,
@@ -658,7 +655,6 @@ def _descend_cursor_declared(
             parent,
             directory,
             normalize,
-            include_gitignored=include_gitignored,
             root_dir=root_dir,
             root_spec=root_spec,
         )
@@ -711,14 +707,13 @@ def realized_plugin_roots(
 
 def plugin_manifest_root(path: Path, surface: RepoSurface = CURSOR_SURFACE) -> Path | None:
     """The plugin root directory `path` (a plugin manifest file) belongs to,
-    per `surface`'s format conventions — mirrors `_find_plugin_roots`'s
-    own per-candidate root derivation, so a manifest's OWN root is computed
-    the same way here as it is during discovery. This matters because a
-    manifest-dir format (`.cursor-plugin`/`.claude-plugin`) puts the manifest
-    ONE directory below its own root, while the flat Agent Plugins format
-    does not — using `path.parent` unconditionally as "the root" would treat
-    a manifest-dir-format plugin's OWN manifest as nested one level below
-    itself.
+    per `surface`'s format conventions. It uses `plugin_root_for_manifest`,
+    the same helper discovery uses, so a manifest's own root matches the
+    root discovery records. A manifest-dir format puts the file one
+    directory below its root. `.cursor-plugin` and `.claude-plugin` are
+    that shape. The flat Agent Plugins format is not. Using `path.parent`
+    for every file would treat a manifest-dir plugin's own manifest as
+    nested one level below itself.
 
     Returns `None` when `path` doesn't match any recognized format's
     manifest filename/directory shape at all. The surface must be the one
@@ -728,13 +723,9 @@ def plugin_manifest_root(path: Path, surface: RepoSurface = CURSOR_SURFACE) -> P
     beneath itself.
     """
     for fmt in surface.plugin_formats:
-        if path.name != fmt.manifest_filename:
-            continue
-        if fmt.manifest_dir:
-            if path.parent.name != fmt.manifest_dir:
-                continue
-            return path.parent.parent
-        return path.parent
+        root = plugin_root_for_manifest(path, fmt)
+        if root is not None:
+            return root
     return None
 
 
@@ -770,8 +761,13 @@ def _realize_plugins(
     include_gitignored: bool,
     root_dir: Path,
     root_spec,
+    surface: RepoSurface = CURSOR_SURFACE,
 ) -> tuple[list[Path], list[tuple[Node, Path]]]:
     """Realize every qualifying plugin root under `directory`, once each.
+
+    Kind-neutral like `realized_plugin_roots`: the format list and bundled
+    layout come from `surface`, so Devin CLI's three candidates reuse this
+    walk rather than restating its exclusion rules.
 
     `find_plugin_roots` already collapses same-directory candidates to one
     entry (ADR-0053's first-qualifying-candidate precedence via
@@ -807,7 +803,9 @@ def _realize_plugins(
     can reconcile a plugin's bundled command against a same-relative-path
     workspace command instead of letting both survive in the graph.
     """
-    candidates = find_plugin_roots(directory, CURSOR_SURFACE, include_gitignored=include_gitignored)
+    candidates = find_plugin_roots(
+        directory, surface, include_gitignored=include_gitignored, record_gap=graph.record_gap
+    )
     ordered = sorted(candidates, key=lambda entry: len(entry[0].resolve().parts))
     realized: list[Path] = []
     realized_roots: list[Path] = []
@@ -820,35 +818,66 @@ def _realize_plugins(
     for root, fmt in ordered:
         if _strictly_below_realized(root):
             continue
-        if fmt is AGENT_PLUGINS_FORMAT:
-            node = _realize_agent_plugins_root(
-                graph,
-                parent,
-                root,
-                normalize,
-                root_dir=root_dir,
-                root_spec=root_spec,
-            )
-        else:
-            manifest = root / fmt.manifest_dir / fmt.manifest_filename
-            node = descend_into_plugin(
-                graph,
-                parent,
-                root,
-                manifest,
-                normalize,
-                root_dir=root_dir,
-                root_spec=root_spec,
-                surface=CURSOR_SURFACE,
-            )
+        node = realize_plugin_root(
+            graph,
+            parent,
+            root,
+            fmt,
+            normalize,
+            root_dir=root_dir,
+            root_spec=root_spec,
+            surface=surface,
+        )
         if node is not None:
             realized.append(root)
             realized_roots.append(root.resolve())
-            if fmt is not AGENT_PLUGINS_FORMAT:
+            if fmt not in AGENT_PLUGINS_FORMATS:
                 commands_dir = _plugin_commands_dir(root, fmt)
                 if commands_dir is not None:
                     realized_plugin_commands.append((node, commands_dir))
     return realized, realized_plugin_commands
+
+
+def realize_plugin_root(
+    graph: Graph,
+    parent: Node,
+    root: Path,
+    fmt: PluginFormat,
+    normalize,
+    *,
+    root_dir: Path | None,
+    root_spec,
+    surface: RepoSurface,
+) -> Node | None:
+    """Realize one plugin root whose governing format `fmt` is already
+    resolved. This is the bundle walk `_realize_plugins` applies to each root
+    it finds, shared with a kind that locates its roots another way (Devin's
+    plugin store). Returns `None` when the manifest realizes no plugin."""
+    if fmt in AGENT_PLUGINS_FORMATS:
+        return _realize_agent_plugins_root(
+            graph,
+            parent,
+            root,
+            normalize,
+            root_dir=root_dir,
+            root_spec=root_spec,
+            parse=fmt.parse or agent_plugins.parse,
+            conventional_mcp=(
+                (*surface.bundled.mcp_filenames, "mcp.json")
+                if surface.bundled.mcp_servers_field_selects_sources
+                else None
+            ),
+        )
+    return descend_into_plugin(
+        graph,
+        parent,
+        root,
+        plugin_manifest_path(root, fmt),
+        normalize,
+        root_dir=root_dir,
+        root_spec=root_spec,
+        surface=surface,
+    )
 
 
 def _realize_agent_plugins_root(
@@ -860,6 +889,8 @@ def _realize_agent_plugins_root(
     root_dir: Path | None,
     root_spec,
     plugin_extra: dict | None = None,
+    parse: Callable[..., list] = agent_plugins.parse,
+    conventional_mcp: tuple[str, ...] | None = None,
 ) -> Node | None:
     """Realize an Agent Plugins bundle: `agent_plugins.parse` returns the
     plugin self-ref, its (one-level) skill refs, and its MCP server refs as
@@ -875,12 +906,26 @@ def _realize_agent_plugins_root(
     silently reporting a clean, empty composition for it.
     """
     manifest = plugin_root / "plugin.json"
-    refs = safe_parse(graph, lambda path: agent_plugins.parse(path, strict=True), manifest)
+    refs = safe_parse(graph, lambda path: parse(path, strict=True), manifest)
+    if conventional_mcp is not None and any(component_type_of(r) == "plugin" for r in refs):
+        # A kind that reads more conventional MCP sources than the Agent
+        # Plugins spec's one `mcp.json` (Devin: `.mcp.json`, then `mcp.json`,
+        # first source winning) replaces the parser's MCP refs with its own.
+        eval_root_mcp, spec_mcp = ignore_context(plugin_root, root_dir, root_spec)
+        refs = [r for r in refs if component_type_of(r) != "mcp_server"]
+        refs += devin_config.plugin_mcp_refs(
+            {},
+            plugin_root=plugin_root,
+            manifest_path=manifest,
+            conventional=conventional_mcp,
+            record_gap=graph.record_gap,
+            usable=lambda path: not is_ignored_under(path, eval_root_mcp, spec_mcp),
+        )
     original_self_ref = next((r for r in refs if component_type_of(r) == "plugin"), None)
     if original_self_ref is None:
         return None
     self_ref = original_self_ref
-    eval_root, spec = ignore_context(plugin_root, False, root_dir, root_spec)
+    eval_root, spec = ignore_context(plugin_root, root_dir, root_spec)
     if self_ref.source_manifest and is_ignored_under(
         Path(self_ref.source_manifest), eval_root, spec
     ):
@@ -925,7 +970,6 @@ def _add_cursor_skills(
     normalize,
     *,
     exclude_under: list[Path],
-    include_gitignored: bool,
     root_dir: Path,
     root_spec,
 ) -> None:
@@ -940,7 +984,7 @@ def _add_cursor_skills(
     field is still consulted explicitly so a future loosening of that match
     can't silently start inventorying it.
     """
-    eval_root, spec = ignore_context(directory, include_gitignored, root_dir, root_spec)
+    eval_root, spec = ignore_context(directory, root_dir, root_spec)
     walk_spec = spec if eval_root == directory else None
     exclude_resolved = [p.resolve() for p in exclude_under]
     for path in iter_unignored_files(directory, walk_spec):
@@ -970,15 +1014,7 @@ def _is_cursor_skill_md(path: Path, root: Path, surface: RepoSurface = CURSOR_SU
         return False
     if not parts or parts[-1] != "SKILL.md":
         return False
-    for i in range(len(parts) - 2):
-        if parts[i] not in surface.skill_config_dirs:
-            continue
-        if parts[i + 1] in surface.excluded_skill_dirs:
-            continue
-        if parts[i + 1] != surface.project_skills_subdir:
-            continue
-        return True
-    return False
+    return matches_nested_skill_dir(parts, surface)
 
 
 def _add_scoped_mcps(
@@ -988,7 +1024,6 @@ def _add_scoped_mcps(
     normalize,
     *,
     exclude_under: list[Path],
-    include_gitignored: bool,
     root_dir: Path,
     root_spec,
     surface: RepoSurface = CURSOR_SURFACE,
@@ -999,7 +1034,7 @@ def _add_scoped_mcps(
     is exactly this one path (docs/specs/cursor-agent-kind.md "Where each
     surface loads from").
     """
-    eval_root, spec = ignore_context(directory, include_gitignored, root_dir, root_spec)
+    eval_root, spec = ignore_context(directory, root_dir, root_spec)
     walk_spec = spec if eval_root == directory else None
     exclude_resolved = [p.resolve() for p in exclude_under]
     for path in iter_unignored_files(directory, walk_spec):
@@ -1034,7 +1069,6 @@ def _add_commands_and_subagents(
     normalize,
     *,
     exclude_under: list[Path],
-    include_gitignored: bool,
     root_dir: Path,
     root_spec,
     realized_plugin_commands: list[tuple[Node, Path]] | None = None,
@@ -1065,7 +1099,7 @@ def _add_commands_and_subagents(
     the same precedence walk.
     """
     exclude_resolved = [p.resolve() for p in exclude_under]
-    eval_root, spec = ignore_context(directory, include_gitignored, root_dir, root_spec)
+    eval_root, spec = ignore_context(directory, root_dir, root_spec)
 
     def _is_ignored(path: Path) -> bool:
         try:
@@ -1155,3 +1189,8 @@ def _emit_command_agent(
             continue
         child_node = Node(key=occurrence_key(child_ref, normalize), kind=child_kind, ref=child_ref)
         add_child(graph, self_node, child_node)
+
+
+# Public alias (ADR-0053: a cross-module private import is never the contract).
+# Devin CLI's declared composer realizes its own plugin formats through it.
+realize_plugins = _realize_plugins

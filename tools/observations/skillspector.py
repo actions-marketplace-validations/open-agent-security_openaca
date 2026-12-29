@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from tools.active_in import active_in
-from tools.component_ref import ComponentRef, canonical_component_identity
+from tools.component_ref import ComponentRef, bom_ref_for, canonical_component_identity
+from tools.identity import nonempty_str
 from tools.observations.finding import (
     Confidence,
     ObservationFinding,
@@ -27,6 +28,7 @@ from tools.observations.finding import (
 )
 from tools.posture.finding import PostureFinding, Standards
 from tools.posture.finding import Severity as PostureSeverity
+from tools.posture.rules.skill_capability import _component_path
 
 DEFAULT_COMMAND = "skillspector"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -229,24 +231,6 @@ def collect_skillspector_findings(
     )
 
 
-def collect_skillspector_observations(
-    refs: list[ComponentRef],
-    *,
-    command: str = DEFAULT_COMMAND,
-    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
-    run_command: RunCommand | None = None,
-    progress: ProgressCallback | None = None,
-) -> tuple[list[ObservationFinding], list[str]]:
-    result = collect_skillspector_findings(
-        refs,
-        command=command,
-        timeout_seconds=timeout_seconds,
-        run_command=run_command,
-        progress=progress,
-    )
-    return result.observations, result.warnings
-
-
 def _run_command(args: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(args),
@@ -287,7 +271,9 @@ def _findings_from_sarif(
     for run in _list_of_dicts(sarif.get("runs")):
         driver = _dict_at(run, "tool", "driver")
         source_version = (
-            _str(driver.get("semanticVersion")) or _str(driver.get("version")) or "unknown"
+            nonempty_str(driver.get("semanticVersion"))
+            or nonempty_str(driver.get("version"))
+            or "unknown"
         )
         for result in _list_of_dicts(run.get("results")):
             rule_id = _result_rule_id(result)
@@ -335,7 +321,7 @@ def _observation_from_result(
         categories=list(_CATEGORY_MAP.get(rule_id, [])),
         declared_by=declared_by,
         component_path=_component_path(ref),
-        bom_ref=_bom_ref_for(ref),
+        bom_ref=bom_ref_for(ref),
     )
 
 
@@ -369,13 +355,8 @@ def _posture_from_result(
         standards=Standards(),
         remediation=message,
         evidence=evidence,
-        bom_ref=_bom_ref_for(ref),
+        bom_ref=bom_ref_for(ref),
     )
-
-
-def _bom_ref_for(ref: ComponentRef) -> str | None:
-    value = (ref.extra or {}).get("bom_ref")
-    return value if isinstance(value, str) and value else None
 
 
 def _finding_component(ref: ComponentRef) -> dict[str, Any]:
@@ -405,7 +386,7 @@ def _evidence_for_result(
 
 
 def _result_rule_id(result: dict[str, Any]) -> str | None:
-    return _str(result.get("ruleId")) or _str(_dict_at(result, "rule").get("id"))
+    return nonempty_str(result.get("ruleId")) or nonempty_str(_dict_at(result, "rule").get("id"))
 
 
 def _severity(result: dict[str, Any]) -> ObservationSeverity:
@@ -428,7 +409,7 @@ def _severity(result: dict[str, Any]) -> ObservationSeverity:
             if parsed > 0:
                 return "low"
             return "info"
-    level = _str(result.get("level")) or "warning"
+    level = nonempty_str(result.get("level")) or "warning"
     return _LEVEL_TO_SEVERITY.get(level, "medium")
 
 
@@ -453,7 +434,7 @@ def _confidence(result: dict[str, Any]) -> Confidence:
 def _first_string_property(result: dict[str, Any], *names: str) -> str | None:
     properties = _dict_at(result, "properties")
     for name in names:
-        value = _str(properties.get(name))
+        value = nonempty_str(properties.get(name))
         if value is not None:
             return value.lower()
     return None
@@ -471,27 +452,13 @@ def _subject_coordinate(ref: ComponentRef) -> str:
     return canonical_component_identity(ref) or ref.source_manifest
 
 
-def _component_path(ref: ComponentRef) -> list[dict[str, str]]:
-    raw = (ref.extra or {}).get("component_path")
-    if isinstance(raw, list):
-        return [
-            {"type": str(item.get("type")), "name": str(item.get("name"))}
-            for item in raw
-            if isinstance(item, dict)
-            and item.get("type") is not None
-            and item.get("name") is not None
-        ]
-    name = ref.name or canonical_component_identity(ref)
-    return [{"type": "skill", "name": name}] if name else []
-
-
 def _first_location(result: dict[str, Any], scan_path: Path) -> dict[str, Any]:
     for location in _list_of_dicts(result.get("locations")):
         physical = _dict_at(location, "physicalLocation")
         artifact = _dict_at(physical, "artifactLocation")
         region = _dict_at(physical, "region")
         out: dict[str, Any] = {}
-        uri = _str(artifact.get("uri"))
+        uri = nonempty_str(artifact.get("uri"))
         if uri is not None:
             out["uri"] = uri if _is_absolute_uri(uri) else str(scan_path / uri)
         start_line = region.get("startLine")
@@ -512,7 +479,9 @@ def _apply_severity_overrides(
         return
     for run in _list_of_dicts(sarif.get("runs")):
         for result in _list_of_dicts(run.get("results")):
-            rule_id = _str(result.get("ruleId")) or _str(_dict_at(result, "rule").get("id"))
+            rule_id = nonempty_str(result.get("ruleId")) or nonempty_str(
+                _dict_at(result, "rule").get("id")
+            )
             if rule_id is None:
                 continue
             severity = severity_map.get(rule_id)
@@ -546,7 +515,3 @@ def _list_of_dicts(raw: object) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     return [item for item in raw if isinstance(item, dict)]
-
-
-def _str(raw: object) -> str | None:
-    return raw if isinstance(raw, str) and raw else None

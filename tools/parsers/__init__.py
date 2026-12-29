@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, NamedTuple, Union
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple, Union
 from pathspec import GitIgnoreSpec
 
 from tools.component_ref import ComponentRef
+from tools.cursor_files import COMMAND_EXTENSIONS, MAX_TRAVERSAL_DEPTH, SUBAGENT_EXTENSIONS
 from tools.parsers import (
     agent_plugins,
     bun_lock,
@@ -17,10 +19,13 @@ from tools.parsers import (
     claude_settings,
     claude_skill,
     codex_config,
+    devin_config,
     hooks_json,
     mcp_json,
+    opencode_config,
     package_json,
     package_lock_json,
+    pi_config,
     pyproject_toml,
     uv_lock,
 )
@@ -101,38 +106,33 @@ CLAUDE_CODE_MANIFEST_REGISTRY: list[ManifestPattern] = [
     ManifestPattern("**/.claude/agents/**/*.md", _parse_repo_agent),
 ]
 
-# Extension/root sets mirror `tools/cursor_commands.py`/`tools/cursor_subagents.py`
-# exactly (`.codex`/`.agents` are deliberately excluded — neither resolver reads
-# commands or agents from them), so this registry's (n_found, n_failed) counts
-# never disagree with what composition actually discovers and parses.
-_CURSOR_COMMAND_EXTENSIONS = (".md", ".txt")
-_CURSOR_AGENT_EXTENSIONS = (".md", ".mdc", ".markdown")
+# Scope roots for command and subagent globs. `.cursor` comes first so the
+# registry table stays in a stable order. `.codex` and `.agents` are not
+# roots here. Neither resolver reads commands or agents from them.
+# Extensions and depth come from `tools/cursor_files.py`.
 _CURSOR_COMMAND_AGENT_DIRS = (".cursor", ".claude")
-
-# Mirrors `_MAX_TRAVERSAL_DEPTH` in `tools/cursor_commands.py` and
-# `tools/cursor_subagents.py`: both resolvers drop a command/subagent whose
-# path relative to its `commands`/`agents` root exceeds 10 segments. The glob
-# patterns below can't express that limit, so a file past it would otherwise
-# inflate `n_found`/`n_failed` for configuration composition never loads.
-_CURSOR_COMMAND_AGENT_MAX_DEPTH = 10
 
 
 def _within_cursor_traversal_depth(scope_dirname: str, root_dirname: str) -> GuardFn:
+    """Drop a command or subagent past `MAX_TRAVERSAL_DEPTH`.
+
+    The glob cannot express that limit. A deeper file would increase
+    `n_found` for a path the resolver never loads.
+    """
+
     def guard(path: Path, root: Path | None = None, spec: GitIgnoreSpec | None = None) -> bool:
         _ = (root, spec)
         parts = path.parts
         for i in range(len(parts) - 1, 0, -1):
             if parts[i] == root_dirname and parts[i - 1] == scope_dirname:
-                return len(parts) - i - 1 <= _CURSOR_COMMAND_AGENT_MAX_DEPTH
+                return len(parts) - i - 1 <= MAX_TRAVERSAL_DEPTH
         return True
 
     return guard
 
 
 def _parse_repo_cursor_command(path: Path) -> list[ComponentRef]:
-    return claude_command_agent.parse_file(
-        path, kind="command", extensions=_CURSOR_COMMAND_EXTENSIONS
-    )
+    return claude_command_agent.parse_file(path, kind="command", extensions=COMMAND_EXTENSIONS)
 
 
 def _parse_repo_cursor_agent(path: Path) -> list[ComponentRef]:
@@ -144,7 +144,7 @@ def _parse_repo_cursor_agent(path: Path) -> list[ComponentRef]:
     # frontmatter/`mcpServers`/`hooks` silently parses as an empty/partial
     # agent and coverage reports a clean parse for a file that dropped data.
     return claude_command_agent.parse_file(
-        path, kind="agent", extensions=_CURSOR_AGENT_EXTENSIONS, strict=True
+        path, kind="agent", extensions=SUBAGENT_EXTENSIONS, strict=True
     )
 
 
@@ -259,7 +259,7 @@ CURSOR_MANIFEST_REGISTRY: list[ManifestPattern] = [
             _within_cursor_traversal_depth(dirname, "commands"),
         )
         for dirname in _CURSOR_COMMAND_AGENT_DIRS
-        for ext in _CURSOR_COMMAND_EXTENSIONS
+        for ext in COMMAND_EXTENSIONS
     ),
     *(
         ManifestPattern(
@@ -268,7 +268,7 @@ CURSOR_MANIFEST_REGISTRY: list[ManifestPattern] = [
             _within_cursor_traversal_depth(dirname, "agents"),
         )
         for dirname in _CURSOR_COMMAND_AGENT_DIRS
-        for ext in _CURSOR_AGENT_EXTENSIONS
+        for ext in SUBAGENT_EXTENSIONS
     ),
     ManifestPattern("**/.cursor-plugin/plugin.json", claude_plugin.parse),
     # Cursor's ordered candidate list includes Claude Code's manifest, so a
@@ -283,46 +283,44 @@ CURSOR_MANIFEST_REGISTRY: list[ManifestPattern] = [
 ]
 
 
-def _is_resolved_codex_plugin_format(manifest_dir: str) -> GuardFn:
-    """Claim a Codex plugin-root candidate only if it's the one
-    `_resolve_plugin_format` actually picks for that root.
+def _matches_resolved_plugin_format(
+    path: Path,
+    root: Path | None,
+    spec: GitIgnoreSpec | None,
+    surface: RepoSurface,
+    manifest_dir: str,
+) -> bool:
+    """Whether composition selects the format with this manifest directory.
 
-    Composition reads exactly one manifest per plugin root — the first
-    candidate in `CODEX_SURFACE.plugin_formats` that both exists and
-    qualifies (ADR-0053: "first qualifying candidate", not first path-shape
-    match). Without this guard, a root carrying both `.codex-plugin/plugin.json`
-    and `.claude-plugin/plugin.json` has BOTH claimed and parsed independently
-    by this registry: `source_unit_count` double-counts one real manifest, and
-    a malformed *unused* fallback (or a `.codex-plugin` candidate that fails
-    `detect` but still happens to parse) can register a `parse_failed` for a
-    file composition never reads — in either direction, the count disagrees
-    with what `_add_codex_declared_config_mcps`'s plugin branch actually
-    composes.
+    The root is `plugin_root_for_manifest`, the same helper discovery uses.
+    A manifest-dir format keeps the file one level below the root. An empty
+    manifest directory keeps `plugin.json` in the root. `root` and `spec`
+    are the walk's gitignore context. Omitting them makes a gitignored
+    higher-precedence candidate look present, and this guard then rejects
+    the fallback composition reads.
 
-    `resolve_plugin_format` must see the SAME `eval_root`/`spec` gitignore
-    context `_find_plugin_roots` resolves this root's plugin format under
-    (`root`/`spec` here are exactly that: the scan root and gitignore spec
-    the walk calling this guard is using) — passing none, as an earlier
-    version of this guard did, makes it treat a gitignored higher-precedence
-    candidate as present. A root where `.codex-plugin/plugin.json` is
-    gitignored but `.claude-plugin/plugin.json` is not would then have this
-    guard pick the invisible `.codex-plugin` candidate and reject the visible
-    `.claude-plugin` one composition actually reads — the exact double-count/
-    phantom-failure bug this guard exists to prevent, just for the opposite
-    candidate.
-
-    Local import: `tools.graph_build` imports `tools.parsers` at module scope
-    (same cycle `plugin_owned_roots` already breaks this way for
-    `tools.graph_build_cursor`).
+    Local import: `tools.graph_build` imports `tools.parsers` at module scope.
     """
+    from tools.graph_build import plugin_root_for_manifest, resolve_plugin_format
 
+    plugin_root = None
+    for fmt in surface.plugin_formats:
+        if fmt.manifest_dir != manifest_dir:
+            continue
+        plugin_root = plugin_root_for_manifest(path, fmt)
+        if plugin_root is not None:
+            break
+    if plugin_root is None:
+        return False
+    resolved = resolve_plugin_format(plugin_root, surface, eval_root=root, spec=spec)
+    return resolved is not None and resolved.manifest_dir == manifest_dir
+
+
+def _is_resolved_codex_plugin_format(manifest_dir: str) -> GuardFn:
     def guard(path: Path, root: Path | None = None, spec: GitIgnoreSpec | None = None) -> bool:
-        from tools.graph_build import resolve_plugin_format
         from tools.repo_surface import CODEX_SURFACE
 
-        plugin_root = path.parent.parent
-        fmt = resolve_plugin_format(plugin_root, CODEX_SURFACE, eval_root=root, spec=spec)
-        return fmt is not None and fmt.manifest_dir == manifest_dir
+        return _matches_resolved_plugin_format(path, root, spec, CODEX_SURFACE, manifest_dir)
 
     return guard
 
@@ -371,8 +369,292 @@ CODEX_MANIFEST_REGISTRY: list[ManifestPattern] = [
     ),
 ]
 
+
+def _import_owner(path: Path, marker: str | None) -> Path:
+    """The directory an imported file configures: the one holding the nearest
+    `marker` directory above it, or the file's own directory."""
+    if marker is not None:
+        parts = path.parts
+        for index in range(len(parts) - 2, -1, -1):
+            if parts[index] == marker:
+                return Path(*parts[:index]) if index else Path(".")
+    return path.parent
+
+
+def _devin_import_enabled(tool: str, marker: str | None) -> GuardFn:
+    """Claim an imported file only while Devin's `read_config_from` switch for
+    `tool` is on where the file sits, the same judgement composition makes
+    (`tools.graph_build_devin`), so a switched-off import neither counts as a
+    source unit nor registers a parse failure for a file Devin does not read."""
+
+    def guard(path: Path, root: Path | None = None, spec: GitIgnoreSpec | None = None) -> bool:
+        _ = spec
+        owner = _import_owner(path, marker)
+        return devin_config.ImportSwitches(stop_at=root if root is not None else owner).enabled(
+            owner, tool
+        )
+
+    return guard
+
+
+def _is_first_devin_agent_file(path: Path, root=None, spec=None) -> bool:
+    """A directory-form subagent reads one file: `AGENT.md`, then `AGENTS.md`,
+    `agent.md`, `agents.md`."""
+    _ = (root, spec)
+    for filename in ("AGENT.md", "AGENTS.md", "agent.md", "agents.md"):
+        if (path.parent / filename).is_file():
+            return path.name == filename
+    return False
+
+
+def _is_resolved_devin_plugin_format(manifest_dir: str) -> GuardFn:
+    def guard(path: Path, root: Path | None = None, spec: GitIgnoreSpec | None = None) -> bool:
+        from tools.repo_surface import DEVIN_SURFACE
+
+        return _matches_resolved_plugin_format(path, root, spec, DEVIN_SURFACE, manifest_dir)
+
+    return guard
+
+
+def _parse_repo_devin_plugin(path: Path) -> list[ComponentRef]:
+    from tools.repo_surface import DEVIN_SURFACE
+
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not DEVIN_SURFACE.plugin_formats[0].detect(data):
+        raise ValueError(f"{path}: not a plugin manifest Devin loads")
+    return claude_plugin.parse(path)
+
+
+def _parse_repo_devin_agent_plugins(path: Path) -> list[ComponentRef]:
+    # Devin reads an unrecognized Agent Plugins version best-effort, the same
+    # judgement its plugin format makes for composition.
+    return agent_plugins.parse(path, strict=True, best_effort=True)
+
+
+def _parse_repo_devin_mcp(path: Path) -> list[ComponentRef]:
+    return devin_config.parse_mcp_file(path)
+
+
+def _parse_repo_claude_mcp(path: Path) -> list[ComponentRef]:
+    # Claude Code's `.mcp.json` may be a bare `{name: server}` map.
+    return devin_config.parse_mcp_file(path, allow_flat=True)
+
+
+def _parse_repo_devin_settings(path: Path) -> list[ComponentRef]:
+    scope = "local" if path.name.endswith(".local.json") else "project"
+    return devin_config.parse_settings_file(path, scope=scope)
+
+
+def _parse_repo_devin_hooks(path: Path) -> list[ComponentRef]:
+    return hooks_json.parse_whole_file_hooks(path, scope="project", strict=True)
+
+
+def _parse_repo_devin_agent(path: Path) -> list[ComponentRef]:
+    fallback = path.parent.name if path.parent.parent.name == "agents" else None
+    return claude_command_agent.parse_file(path, kind="agent", name_fallback=fallback)[:1]
+
+
+# Devin CLI's manifest surface, mirroring `tools/graph_build_devin.py`. Every
+# file Devin reads is JSON with comments, so its own and imported MCP and
+# settings files go through `devin_config` rather than `mcp_json.parse`. No
+# `.claude/agents` route: the Claude Code import names rules, skills, commands
+# and MCP servers, not subagents.
+DEVIN_MANIFEST_REGISTRY: list[ManifestPattern] = [
+    ManifestPattern("**/.devin/mcp_config.json", _parse_repo_devin_mcp),
+    ManifestPattern("**/.devin/mcp_config.local.json", _parse_repo_devin_mcp),
+    ManifestPattern("**/.devin/config.json", _parse_repo_devin_settings),
+    ManifestPattern("**/.devin/config.local.json", _parse_repo_devin_settings),
+    ManifestPattern("**/.devin/hooks.v1.json", _parse_repo_devin_hooks),
+    # Devin's own and the shared skill roots are one level deep.
+    ManifestPattern("**/.devin/skills/*/SKILL.md", claude_skill.parse),
+    ManifestPattern("**/.cognition/skills/*/SKILL.md", claude_skill.parse),
+    ManifestPattern("**/.agents/skills/*/SKILL.md", claude_skill.parse),
+    ManifestPattern(
+        "**/.windsurf/skills/*/SKILL.md",
+        claude_skill.parse,
+        _devin_import_enabled(devin_config.IMPORT_WINDSURF, ".windsurf"),
+    ),
+    # Claude Code's and Copilot's skill imports are one level deep too: the
+    # docs write `**/SKILL.md`, the binary loads `<root>/<name>/SKILL.md`.
+    ManifestPattern(
+        "**/.claude/skills/*/SKILL.md",
+        claude_skill.parse,
+        _devin_import_enabled(devin_config.IMPORT_CLAUDE, ".claude"),
+    ),
+    ManifestPattern(
+        "**/.github/skills/*/SKILL.md",
+        claude_skill.parse,
+        _devin_import_enabled(devin_config.IMPORT_COPILOT, ".github"),
+    ),
+    ManifestPattern(
+        "**/.claude/commands/**/*.md",
+        _parse_repo_command,
+        _devin_import_enabled(devin_config.IMPORT_CLAUDE, ".claude"),
+    ),
+    ManifestPattern(
+        ".mcp.json",
+        _parse_repo_claude_mcp,
+        _devin_import_enabled(devin_config.IMPORT_CLAUDE, None),
+    ),
+    *(
+        ManifestPattern(
+            f"**/.claude/{filename}",
+            _parse_repo_devin_settings,
+            _devin_import_enabled(devin_config.IMPORT_CLAUDE, ".claude"),
+        )
+        for filename in ("settings.json", "settings.local.json")
+    ),
+    ManifestPattern(
+        "**/.cursor/mcp.json",
+        _parse_repo_devin_mcp,
+        _devin_import_enabled(devin_config.IMPORT_CURSOR, ".cursor"),
+    ),
+    *(
+        ManifestPattern(f"**/{dirname}/agents/*.md", _parse_repo_devin_agent)
+        for dirname in (".devin", ".agents")
+    ),
+    *(
+        ManifestPattern(
+            f"**/{dirname}/agents/*/{filename}",
+            _parse_repo_devin_agent,
+            _is_first_devin_agent_file,
+        )
+        for dirname in (".devin", ".agents")
+        for filename in ("AGENT.md", "AGENTS.md", "agent.md", "agents.md")
+    ),
+    # Unguarded: Devin reads its own manifest whenever it is present and,
+    # rejecting it, reads no other at that root, so the resolver's decision
+    # rests on this file every time. A rejected one fails here.
+    ManifestPattern("**/.devin-plugin/plugin.json", _parse_repo_devin_plugin),
+    ManifestPattern(
+        "**/.claude-plugin/plugin.json",
+        claude_plugin.parse,
+        _is_resolved_devin_plugin_format(".claude-plugin"),
+    ),
+    ManifestPattern(
+        "plugin.json",
+        _parse_repo_devin_agent_plugins,
+        _is_resolved_devin_plugin_format(""),
+    ),
+]
+
+
+def _is_loaded_pi_skill(root_dirname: str) -> GuardFn:
+    """Claim a `SKILL.md` only where Pi's recursive skill walk reaches it: no
+    `.`-prefixed or `node_modules` directory below the skill root, and no
+    `SKILL.md` in a directory above it, where the walk stops."""
+
+    def guard(path: Path, root: Path | None = None, spec: GitIgnoreSpec | None = None) -> bool:
+        _ = spec
+        rel = path.relative_to(root) if root is not None and path.is_relative_to(root) else path
+        parts = rel.parts
+        for index in range(len(parts) - 2):
+            if parts[index] != root_dirname or parts[index + 1] != "skills":
+                continue
+            between = parts[index + 2 : -1]
+            if any(part.startswith(".") or part == "node_modules" for part in between):
+                return False
+            skills_root = path.parents[len(parts) - 3 - index]
+            return not any(
+                (skills_root.joinpath(*between[:depth]) / "SKILL.md").is_file()
+                for depth in range(len(between))
+            )
+        return False
+
+    return guard
+
+
+def _parse_repo_pi_extension(path: Path) -> list[ComponentRef]:
+    name = path.parent.name if path.name in pi_config.INDEX_FILENAMES else path.stem
+    return [
+        ComponentRef(
+            name=name,
+            source_manifest=str(path),
+            source_locator="$",
+            extra={"component_type": "plugin"},
+        )
+    ]
+
+
+# Pi's manifest surface, mirroring `tools/graph_build_pi.py`. A project's
+# `.pi/` and the shared `.agents/skills` are read at any depth, because any
+# directory of a repository can be Pi's working directory. The prompts
+# directory loads its direct children only; a skill root is walked
+# recursively. An extension directory's `package.json` is claimed first by the
+# host-agnostic route.
+PI_MANIFEST_REGISTRY: list[ManifestPattern] = [
+    ManifestPattern("**/.pi/mcp.json", pi_config.parse_mcp_file),
+    ManifestPattern("**/.pi/settings.json", pi_config.parse_settings_file),
+    ManifestPattern("**/.pi/skills/**/SKILL.md", claude_skill.parse, _is_loaded_pi_skill(".pi")),
+    ManifestPattern(
+        "**/.agents/skills/**/SKILL.md", claude_skill.parse, _is_loaded_pi_skill(".agents")
+    ),
+    ManifestPattern("**/.pi/prompts/*.md", _parse_repo_command),
+    *(
+        ManifestPattern(f"**/.pi/extensions/{pattern}", _parse_repo_pi_extension)
+        for pattern in (
+            *(f"*{suffix}" for suffix in pi_config.EXTENSION_SUFFIXES),
+            *(f"*/{name}" for name in pi_config.INDEX_FILENAMES),
+        )
+    ),
+]
+
+
+def _parse_repo_opencode_agent(path: Path) -> list[ComponentRef]:
+    return claude_command_agent.parse_file(path, kind="agent")[:1]
+
+
+def _no_hidden_opencode_skill_dir(path: Path, root=None, spec=None) -> bool:
+    """OpenCode's configuration-directory skill glob does not match a hidden
+    directory (`{skill,skills}/**/SKILL.md`, `dot` unset), so neither does
+    this count."""
+    parts = path.parts
+    for index in range(len(parts) - 2, -1, -1):
+        if parts[index] in opencode_config.SKILL_DIRS:
+            return not any(part.startswith(".") for part in parts[index + 1 : -1])
+    return True
+
+
+# OpenCode's manifest surface, mirroring `tools/graph_build_opencode.py`. Its
+# skill and Markdown globs are recursive, unlike Devin's.
+OPENCODE_MANIFEST_REGISTRY: list[ManifestPattern] = [
+    *(
+        ManifestPattern(filename, opencode_config.parse_file)
+        for filename in opencode_config.PROJECT_FILENAMES
+    ),
+    *(
+        ManifestPattern(f"**/.opencode/{dirname}/**/*.md", _parse_repo_opencode_agent)
+        for dirname in opencode_config.AGENT_DIRS
+    ),
+    *(
+        ManifestPattern(f"**/.opencode/{dirname}/*.md", _parse_repo_opencode_agent)
+        for dirname in opencode_config.MODE_DIRS
+    ),
+    *(
+        ManifestPattern(f"**/.opencode/{dirname}/**/*.md", _parse_repo_command)
+        for dirname in opencode_config.COMMAND_DIRS
+    ),
+    *(
+        ManifestPattern(f"**/.opencode/{dirname}/*{suffix}", opencode_config.parse_plugin_file)
+        for dirname in opencode_config.PLUGIN_DIRS
+        for suffix in opencode_config.PLUGIN_SUFFIXES
+    ),
+    *(
+        ManifestPattern(
+            f"**/.opencode/{dirname}/**/SKILL.md",
+            claude_skill.parse,
+            _no_hidden_opencode_skill_dir,
+        )
+        for dirname in opencode_config.SKILL_DIRS
+    ),
+    *(
+        ManifestPattern(f"**/{owner}/skills/**/SKILL.md", claude_skill.parse)
+        for owner in opencode_config.EXTERNAL_SKILL_OWNERS
+    ),
+]
+
 # Compat alias: today's flat registry, kept byte-identical in content so
-# `parse_repo`/`parse_repo_grouped` no-arg defaults, and
+# `parse_repo_grouped` no-arg defaults, and
 # `claude_code.KIND.manifest_patterns == tuple(REGISTRY)`, are unaffected.
 REGISTRY: list[ManifestPattern] = [*HOST_AGNOSTIC_REGISTRY, *CLAUDE_CODE_MANIFEST_REGISTRY]
 
@@ -476,7 +758,7 @@ def parse_repo_grouped(
 
     Per-manifest groups preserve duplicates intentionally — verbose output
     should show what each manifest declared, even if another manifest's parse
-    path discovered the same component. Use `flatten_grouped` (or `parse_repo`)
+    path discovered the same component. Use `flatten_grouped`
     when a deduplicated cross-manifest ref list is needed for matching/SARIF;
     those callers want one finding per logical component, not per discovery
     path.
@@ -606,9 +888,9 @@ def flatten_grouped(
             # Resolve source_manifest to an absolute path so that relative
             # and absolute references to the same file collapse to the same
             # key. Without this, `--target .` produces a relative path from
-            # the direct rglob hit while _parse_mcp_servers_from_plugin_json
-            # calls Path.resolve() internally, yielding different strings for
-            # the same file and breaking dedup.
+            # the direct rglob hit. `resolve_within` resolves the path a
+            # plugin `mcpServers` string names, so that string is absolute.
+            # The two strings differ for one file, and dedup fails.
             manifest_key = str(Path(r.source_manifest).resolve()) if r.source_manifest else ""
             key = (
                 manifest_key,
@@ -623,9 +905,3 @@ def flatten_grouped(
             seen.add(key)
             refs.append(r)
     return refs
-
-
-def parse_repo(root: Path, include_gitignored: bool = False) -> list[ComponentRef]:
-    """Walk `root` and return deduplicated ComponentRefs from all known manifests."""
-    grouped, _ = parse_repo_grouped(root, include_gitignored=include_gitignored)
-    return flatten_grouped(grouped)

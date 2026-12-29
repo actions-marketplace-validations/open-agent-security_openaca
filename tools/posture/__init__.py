@@ -11,19 +11,26 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
-from tools.component_ref import ComponentRef, canonical_component_identity
+from tools.component_ref import (
+    ComponentRef,
+    canonical_component_identity,
+    component_path_leaf_name,
+)
+from tools.parsers import jsonc, settings_layers
 from tools.parsers.gitignore import is_ignored, load_gitignore_spec
 from tools.parsers.settings_layers import load as _load_settings_layers
+from tools.posture import devin_permissions
 from tools.posture.finding import PostureFinding, Standards
 from tools.posture.rules import (
     api_endpoint_override,
     command_policy_allow,
     insecure_transport,
     mcp_auto_approve,
+    mcp_header_credential,
     mutable_install,
     project_trust,
     skill_capability,
@@ -41,9 +48,16 @@ __all__ = [
     "collect_cursor_endpoint_permissions_manifests",
     "collect_cursor_mcp_manifests",
     "collect_cursor_permissions_manifests",
+    "collect_devin_endpoint_mcp_manifests",
+    "collect_devin_endpoint_permissions_manifests",
+    "collect_devin_mcp_manifests",
+    "collect_devin_permissions_manifests",
     "collect_endpoint_mcp_manifests",
     "collect_endpoint_settings_manifests",
     "collect_mcp_manifests",
+    "collect_pi_endpoint_mcp_manifests",
+    "collect_pi_mcp_manifests",
+    "collect_pi_project_trust_manifests",
     "collect_settings_manifests",
     "no_manifests",
     "resolve_cursor_permissions",
@@ -59,6 +73,7 @@ KNOWN_RULE_IDS: frozenset[str] = frozenset(
         mutable_install.RULE_ID,
         insecure_transport.RULE_ID,
         mcp_auto_approve.RULE_ID,
+        mcp_header_credential.RULE_ID,
         api_endpoint_override.RULE_ID,
         skill_capability.RULE_ID,
         command_policy_allow.RULE_ID,
@@ -90,6 +105,8 @@ def run_posture_rules(
     agent_kind: str | None = None,
     agent_id: str | None = None,
     extra_manifests: Mapping[str, list[tuple[Path, dict]]] | None = None,
+    config_dir: Path | None = None,
+    project_root: Path | None = None,
 ) -> list[PostureFinding]:
     """Run all V0 posture rules and concatenate their findings.
 
@@ -97,12 +114,33 @@ def run_posture_rules(
     but *applicability* is declared, because a settings key can mean something
     different, or nothing, in another runtime. `allowed_rules=None` means every
     rule applies.
+
+    `config_dir`/`project_root` are the installed agent's own (`None` for a
+    declared agent — see `_settings_scope_paths`); they identify settings-scope
+    files that `collect_endpoint_settings_manifests` already folded into
+    `settings_manifests`'s effective merge, so the raw-ref fallback below never
+    re-derives one of them from disk.
     """
     settings_manifests = settings_manifests or []
     findings: list[PostureFinding] = []
     findings.extend(mutable_install.check_mutable_install(refs, agent_kind=agent_kind))
     findings.extend(insecure_transport.check_insecure_transport(manifests))
-    findings.extend(mcp_auto_approve.check_mcp_auto_approve(manifests + settings_manifests))
+    findings.extend(
+        mcp_header_credential.check_mcp_header_credential(
+            manifests
+            + settings_manifests
+            + _uncovered_ref_mcp_manifests(
+                refs,
+                manifests + settings_manifests,
+                extra_covered=_settings_scope_paths(config_dir, project_root),
+            )
+        )
+    )
+    findings.extend(
+        mcp_auto_approve.check_mcp_auto_approve(
+            manifests + settings_manifests, agent_kind=agent_kind
+        )
+    )
     findings.extend(api_endpoint_override.check_api_endpoint_override(settings_manifests))
     findings.extend(skill_capability.check_skill_executable_tools(refs, agent_kind=agent_kind))
     # Surfaces that declare no components and so have no manifest channel of
@@ -110,9 +148,13 @@ def run_posture_rules(
     # `(mcp, settings)` pair has no room for a third or fourth, and overloading
     # either slot would make one rule's input depend on another's shape.
     extras = extra_manifests or {}
+    # Devin CLI's `permissions` view travels in the settings slot, as Cursor's
+    # `permissions.json` view does, because it is read at both composition
+    # sources; its `Exec(…)` entries are command policy (ADR-0073).
     findings.extend(
         command_policy_allow.check_command_policy_allow(
-            extras.get(command_policy_allow.RULE_ID, [])
+            extras.get(command_policy_allow.RULE_ID, []) + settings_manifests,
+            agent_kind=agent_kind,
         )
     )
     findings.extend(project_trust.check_project_trust(extras.get(project_trust.RULE_ID, [])))
@@ -178,16 +220,24 @@ def _declared_path(finding: PostureFinding) -> str | None:
     """The manifest path a candidate ref's `source_manifest` must match,
     or `None` when no such constraint applies.
 
-    Only meaningful when `declared_by.kind == "manifest"` — the finding's
-    own source file IS the manifest that also composed the component (e.g.
-    an `autoApprove` field inside `mcp.json` itself). A separate policy file
-    (Cursor's `permissions.json`, `kind: "permissions"`) names no manifest:
-    every one of its findings would otherwise fail this check against every
-    candidate ref (a server's `source_manifest` is `mcp.json`, never
-    `permissions.json`) and never attach a `bom_ref`, even when the server
-    name uniquely identifies a composed component. For those, alias +
-    component_type matching alone decides.
+    `component_source` wins when set: a settings-layer finding can be
+    declared by a scope that owns only a risk-relevant field and has neither
+    `url` nor `command`, so no ref is ever emitted with THAT scope as
+    `source_manifest` (see `PostureFinding.component_source`). Falling back
+    to `declared_by.path` there would never attach a `bom_ref`.
+
+    Otherwise, only meaningful when `declared_by.kind == "manifest"` — the
+    finding's own source file IS the manifest that also composed the
+    component (e.g. an `autoApprove` field inside `mcp.json` itself). A
+    separate policy file (Cursor's `permissions.json`, `kind: "permissions"`)
+    names no manifest: every one of its findings would otherwise fail this
+    check against every candidate ref (a server's `source_manifest` is
+    `mcp.json`, never `permissions.json`) and never attach a `bom_ref`, even
+    when the server name uniquely identifies a composed component. For
+    those, alias + component_type matching alone decides.
     """
+    if finding.component_source is not None:
+        return finding.component_source
     if not isinstance(finding.declared_by, dict):
         return None
     if finding.declared_by.get("kind") != "manifest":
@@ -228,6 +278,24 @@ def _normalize_alias(value: object) -> str:
     return normalized
 
 
+def _append_unique_json_object(path: Path, seen: set[Path], out: list[tuple[Path, dict]]) -> None:
+    """Append `path` when it is a JSON object this scan has not read.
+
+    The key is the resolved path, so two names for one file count once.
+    A read or parse failure is skipped.
+    """
+    resolved = path.resolve()
+    if resolved in seen:
+        return
+    seen.add(resolved)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if isinstance(data, dict):
+        out.append((path, data))
+
+
 def collect_mcp_manifests(
     roots: list[Path],
     include_gitignored: bool = True,
@@ -260,31 +328,13 @@ def collect_mcp_manifests(
             for path in root.rglob(name):
                 if is_ignored(path.relative_to(root), spec):
                     continue
-                resolved = path.resolve()
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-                if isinstance(data, dict):
-                    out.append((path, data))
+                _append_unique_json_object(path, seen, out)
         for path in root.rglob(_PLUGIN_MANIFEST_NAME):
             if path.parent.name != _PLUGIN_MANIFEST_PARENT_DIR:
                 continue
             if is_ignored(path.relative_to(root), spec):
                 continue
-            resolved = path.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(data, dict):
-                out.append((path, data))
+            _append_unique_json_object(path, seen, out)
     return out
 
 
@@ -305,16 +355,7 @@ def collect_settings_manifests(
                 continue
             if is_ignored(path.relative_to(root), spec):
                 continue
-            resolved = path.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(data, dict):
-                out.append((path, data))
+            _append_unique_json_object(path, seen, out)
     return out
 
 
@@ -323,12 +364,10 @@ def collect_endpoint_mcp_manifests(
     project_root: Path | None,
     refs: list[ComponentRef],
 ) -> list[tuple[Path, dict]]:
-    """Collect MCP manifests that belong to the resolved endpoint inventory.
+    """Use composed native/project refs and the selected plugin sources.
 
-    Endpoint mode is install-state-aware. The Claude config directory also
-    contains marketplace catalogs and stale cache versions, so recursively
-    walking the whole directory would report posture findings for components
-    that are not active on the endpoint.
+    Reconstruct native/project entries from refs so posture cannot revive a
+    disabled, invalid or shadowed declaration. Credentials remain transient.
     """
     roots: list[Path] = []
     for ref in refs:
@@ -338,7 +377,12 @@ def collect_endpoint_mcp_manifests(
         if isinstance(install_path, str) and install_path:
             roots.append(Path(install_path))
 
-    out = collect_mcp_manifests(roots)
+    composed = {Path(ref.source_manifest).resolve() for ref in refs if ref.source_manifest}
+    out = [
+        (path, manifest)
+        for path, manifest in collect_mcp_manifests(roots)
+        if path.resolve() in composed
+    ]
     seen = {path.resolve() for path, _ in out}
 
     direct_paths = [
@@ -346,24 +390,183 @@ def collect_endpoint_mcp_manifests(
         config_dir / "mcp.json",
         config_dir / "claude_desktop_config.json",
     ]
-    if project_root is not None:
-        direct_paths.append(project_root / ".mcp.json")
 
     for path in direct_paths:
         if not path.is_file():
             continue
-        resolved = path.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            out.append((path, data))
+        _append_unique_json_object(path, seen, out)
 
+    native_refs = [ref for ref in refs if (ref.extra or {}).get("claude_mcp_scope") is not None]
+    out.extend(_uncovered_ref_mcp_manifests(native_refs, out))
     return out
+
+
+# Risk-relevant `mcpServers.<name>` fields, in the order this picks a single
+# bucket to place a merged server entry under in the returned list. Which
+# field wins here no longer decides `declared_by` for `headers`/`http_headers`
+# or `autoApprove` — those now resolve independently via the
+# `_header_owners`/`_auto_approve_source` sidecars
+# (`_mcp_server_header_field_owners`/`_mcp_server_auto_approve_owner`), each
+# read by the rule it corresponds to regardless of which bucket the entry
+# landed in. This ordering only affects the server-name-level fallback used
+# when no scope directly declares any of these fields.
+_MCP_SERVER_PROVENANCE_FIELDS: tuple[str, ...] = ("headers", "http_headers", "autoApprove")
+
+
+def _mcp_server_field_owner(
+    scope_checks: list[tuple[dict | None, Path]],
+    key: str,
+    sub_key: str,
+    sub_value: dict,
+) -> Path | None:
+    """The scope whose own raw entry declares a risk-relevant field for this
+    merged `mcpServers` entry, or `None` if no scope directly declares any
+    such field (the caller then falls back to server-name-level attribution).
+
+    Used only to pick a single bucket path to place the merged entry under
+    in `collect_endpoint_settings_manifests`'s returned list — not to decide
+    any individual rule's `declared_by` (see `_MCP_SERVER_PROVENANCE_FIELDS`).
+    """
+    for field in _MCP_SERVER_PROVENANCE_FIELDS:
+        if field not in sub_value:
+            continue
+        for scope_data, path in scope_checks:
+            if scope_data is None:
+                continue
+            scope_mcp = scope_data.get(key)
+            if not isinstance(scope_mcp, dict):
+                continue
+            server_entry = scope_mcp.get(sub_key)
+            if isinstance(server_entry, dict) and field in server_entry:
+                return path
+    return None
+
+
+_MCP_COMPONENT_FIELDS: tuple[str, ...] = ("url", "command")
+
+
+def _mcp_server_component_owner(
+    scope_checks: list[tuple[dict | None, Path]],
+    key: str,
+    sub_key: str,
+    sub_value: dict,
+) -> Path | None:
+    """The scope whose raw entry carries the field `_seed_remote_mcps` uses to
+    build this server's `mcp_server` ref (`url`, else `command` — ADR-0020's
+    same URL-over-command precedence) — i.e. the scope the graph actually
+    sets as that ref's `source_manifest`.
+
+    A finding declared by a scope that owns only `headers` or `autoApprove`
+    can never attach a `bom_ref` on its own: `_seed_remote_mcps` parses each
+    scope's raw `mcpServers` entry independently and in strict mode, and an
+    entry with neither `url` nor `command` raises rather than producing a
+    ref, so no ref is ever emitted with that scope as `source_manifest`.
+    Posture rules read this as `PostureFinding.component_source` so
+    `_attach_bom_ref` matches the scope that actually produced the ref, while
+    `declared_by` keeps pointing at the scope a human should edit.
+    """
+    for field in _MCP_COMPONENT_FIELDS:
+        if field not in sub_value:
+            continue
+        for scope_data, path in scope_checks:
+            if scope_data is None:
+                continue
+            scope_mcp = scope_data.get(key)
+            if not isinstance(scope_mcp, dict):
+                continue
+            server_entry = scope_mcp.get(sub_key)
+            if isinstance(server_entry, dict) and field in server_entry:
+                return path
+    return None
+
+
+def _mcp_server_auto_approve_owner(
+    scope_checks: list[tuple[dict | None, Path]],
+    key: str,
+    sub_key: str,
+    sub_value: dict,
+) -> Path | None:
+    """The scope whose raw entry declares `autoApprove` for this server, or
+    `None` if no scope does.
+
+    Resolved independently of `headers`/`http_headers` ownership: picking a
+    single `_mcp_server_field_owner` bucket for the whole merged entry — with
+    `headers` checked first — attributes `autoApprove` to the headers-owning
+    scope whenever the two are split across scopes, even though that scope
+    never declared `autoApprove` itself. `mcp_auto_approve` reads this
+    separately via the `_auto_approve_source` sidecar this feeds, restoring
+    the per-field attribution `collect_endpoint_settings_manifests` gave this
+    rule before `_mcp_server_field_owner` existed.
+    """
+    if "autoApprove" not in sub_value:
+        return None
+    for scope_data, path in scope_checks:
+        if scope_data is None:
+            continue
+        scope_mcp = scope_data.get(key)
+        if not isinstance(scope_mcp, dict):
+            continue
+        server_entry = scope_mcp.get(sub_key)
+        if isinstance(server_entry, dict) and "autoApprove" in server_entry:
+            return path
+    return None
+
+
+_MCP_HEADER_FIELDS: tuple[str, ...] = ("headers", "http_headers")
+
+
+def _mcp_server_header_field_owners(
+    scope_checks: list[tuple[dict | None, Path]],
+    key: str,
+    sub_key: str,
+    sub_value: dict,
+) -> dict[str, Path]:
+    """Map each individual header key in a merged `mcpServers.<name>` entry's
+    `headers`/`http_headers` dict to the scope that actually declares it.
+
+    `_deep_merge` recurses into `headers`/`http_headers` themselves (they are
+    plain dicts), so a merged entry can combine `headers.Authorization` from
+    one scope with an unrelated `headers.Accept` a higher-precedence scope
+    adds to the *same* server. `_mcp_server_field_owner` only checks whether a
+    scope's raw entry contains the `headers` container at all, so it would
+    attribute the whole merged entry — including a credential a lower scope
+    owns — to a higher scope that never declared that header. This resolves
+    ownership at header-key granularity so `mcp_header_credential` can
+    attribute each flagged header to the scope that actually set it, instead
+    of whichever scope happens to touch the container.
+    """
+    owners: dict[str, Path] = {}
+    for field in _MCP_HEADER_FIELDS:
+        merged_headers = sub_value.get(field)
+        if not isinstance(merged_headers, dict):
+            continue
+        for header_name in merged_headers:
+            for scope_data, path in scope_checks:
+                if scope_data is None:
+                    continue
+                scope_mcp = scope_data.get(key)
+                if not isinstance(scope_mcp, dict):
+                    continue
+                server_entry = scope_mcp.get(sub_key)
+                if not isinstance(server_entry, dict):
+                    continue
+                scope_headers = server_entry.get(field)
+                if isinstance(scope_headers, dict) and header_name in scope_headers:
+                    # Keyed by the header's exact spelling, not a lowercased
+                    # form: HTTP header names are case-insensitive, so a plain
+                    # dict merge (`_deep_merge` compares keys literally) can
+                    # keep both `Authorization` and `authorization` as
+                    # distinct entries in `merged_headers` when two scopes set
+                    # the same logical header with different casing.
+                    # Lowercasing this key would collapse both onto one owner
+                    # entry, letting whichever header is processed last win
+                    # attribution for both — including a case where a lower
+                    # scope's literal credential inherits a higher scope's
+                    # indirect-reference owner. `check_mcp_header_credential`
+                    # looks this up by the same exact spelling.
+                    owners[f"{field}.{header_name}"] = path
+                    break
+    return owners
 
 
 def collect_endpoint_settings_manifests(
@@ -374,10 +577,10 @@ def collect_endpoint_settings_manifests(
 
     Returns one tuple per scope file that owns at least one key in the merged
     effective view. Scalar top-level keys are attributed to the highest-precedence
-    scope (local > project > user) that defines that key. Dict-valued top-level
-    keys (e.g. ``env``, ``mcpServers``) are split at sub-key granularity so that
-    ``env.ANTHROPIC_BASE_URL`` from user scope and ``env.DEBUG`` from local scope
-    are each attributed to the file that actually defines them, preventing
+    scope (managed > local > project > user) that defines that key. Dict-valued
+    top-level keys (e.g. ``env``, ``mcpServers``) are split at sub-key granularity
+    so that ``env.ANTHROPIC_BASE_URL`` from user scope and ``env.DEBUG`` from local
+    scope are each attributed to the file that actually defines them, preventing
     remediation from being misdirected to the wrong settings file.
 
     The merged effective value is used for every entry (not the raw per-scope
@@ -389,12 +592,25 @@ def collect_endpoint_settings_manifests(
     if not effective:
         return []
 
-    # Scope order: highest precedence first.
+    # Scope order: highest precedence first, matching SCOPE_PRECEDENCE. Managed
+    # policy can be a merged view of a base file plus `managed-settings.d/*.json`
+    # drop-ins (settings_layers.load_managed), so the representative path below
+    # is a provenance label, not a claim that this exact file holds the value —
+    # the same convention `graph_build._seed_remote_mcps` uses so a managed MCP
+    # server's `source_manifest` and this attribution agree, letting
+    # `_attach_bom_ref` match the graph's managed-settings component.
+    paths = settings_layers.settings_paths_by_scope(config_dir, project_root)
+    layer_for: dict[settings_layers.Scope, dict | None] = {
+        "managed": layers.managed,
+        "local": layers.local,
+        "project": layers.project,
+        "user": layers.user,
+    }
     scope_checks: list[tuple[dict | None, Path]] = []
-    if project_root is not None:
-        scope_checks.append((layers.local, project_root / ".claude" / "settings.local.json"))
-        scope_checks.append((layers.project, project_root / ".claude" / "settings.json"))
-    scope_checks.append((layers.user, config_dir / "settings.json"))
+    for scope in settings_layers.SCOPE_PRECEDENCE:
+        path = paths[scope]
+        if path is not None:
+            scope_checks.append((layer_for[scope], path))
 
     path_to_keys: dict[Path, dict] = {}
     for key, merged_value in effective.items():
@@ -405,62 +621,60 @@ def collect_endpoint_settings_manifests(
             # point to different source files.
             for sub_key, sub_value in merged_value.items():
                 source_path = config_dir / "settings.json"  # fallback: user scope
-                if (
-                    key == "mcpServers"
-                    and isinstance(sub_value, dict)
-                    and "autoApprove" in sub_value
-                ):
-                    # Attribute to the scope that owns autoApprove for this
-                    # server entry, since that is the field the
-                    # mcp_auto_approve rule evaluates as the risk signal.
-                    # Falls back to server-name-level attribution if no scope
-                    # directly sets autoApprove (e.g. it arrived via deep-merge
-                    # from a value that wasn't present in any raw scope).
-                    found = False
-                    for scope_data, path in scope_checks:
-                        if scope_data is None:
-                            continue
-                        scope_mcp = scope_data.get(key)
-                        if not isinstance(scope_mcp, dict):
-                            continue
-                        server_entry = scope_mcp.get(sub_key)
-                        if (
-                            isinstance(server_entry, dict)
-                            and "autoApprove" in server_entry
-                            and path.is_file()
-                        ):
-                            source_path = path
-                            found = True
-                            break
-                    if not found:
-                        for scope_data, path in scope_checks:
-                            if scope_data is None:
-                                continue
-                            scope_dict = scope_data.get(key)
-                            if (
-                                isinstance(scope_dict, dict)
-                                and sub_key in scope_dict
-                                and path.is_file()
-                            ):
-                                source_path = path
-                                break
+                owner = None
+                if key == "mcpServers" and isinstance(sub_value, dict):
+                    owner = _mcp_server_field_owner(scope_checks, key, sub_key, sub_value)
+                    header_owners = _mcp_server_header_field_owners(
+                        scope_checks, key, sub_key, sub_value
+                    )
+                    auto_approve_owner = _mcp_server_auto_approve_owner(
+                        scope_checks, key, sub_key, sub_value
+                    )
+                    component_owner = _mcp_server_component_owner(
+                        scope_checks, key, sub_key, sub_value
+                    )
+                    # Sidecar values are kept as `Path` objects, never `str`,
+                    # so a same-named key smuggled in from raw manifest
+                    # content (`json.loads` can only ever produce `str`, not
+                    # `Path`) can never be mistaken for collector-computed
+                    # provenance by the `isinstance(..., Path)` checks in
+                    # `mcp_header_credential`/`mcp_auto_approve`. `sub_value`
+                    # up to this point is the deep-merged effective entry,
+                    # which can itself carry an attacker-controlled literal
+                    # `_header_owners`/`_component_source`/`_auto_approve_source`
+                    # key from an untrusted scope file — `{**sub_value, **sidecar}`
+                    # below overwrites any such key, but only the type
+                    # distinction stops a *raw-walked* manifest (one that
+                    # never passes through this merge at all) from forging
+                    # the same keys with plain strings.
+                    sidecar: dict[str, object] = {}
+                    if header_owners:
+                        sidecar["_header_owners"] = dict(header_owners)
+                    if auto_approve_owner is not None:
+                        sidecar["_auto_approve_source"] = auto_approve_owner
+                    if component_owner is not None:
+                        sidecar["_component_source"] = component_owner
+                    if sidecar:
+                        sub_value = {**sub_value, **sidecar}
+                if owner is not None:
+                    source_path = owner
                 else:
+                    # Falls back to server-name-level attribution if no scope
+                    # directly sets a risk-relevant field (e.g. it arrived via
+                    # deep-merge from a value that wasn't present in any raw
+                    # scope), and unconditionally for every non-mcpServers key.
                     for scope_data, path in scope_checks:
                         if scope_data is None:
                             continue
                         scope_dict = scope_data.get(key)
-                        if (
-                            isinstance(scope_dict, dict)
-                            and sub_key in scope_dict
-                            and path.is_file()
-                        ):
+                        if isinstance(scope_dict, dict) and sub_key in scope_dict:
                             source_path = path
                             break
                 path_to_keys.setdefault(source_path, {}).setdefault(key, {})[sub_key] = sub_value
         else:
             source_path = config_dir / "settings.json"  # fallback: user scope
             for scope_data, path in scope_checks:
-                if scope_data is not None and key in scope_data and path.is_file():
+                if scope_data is not None and key in scope_data:
                     source_path = path
                     break
             path_to_keys.setdefault(source_path, {})[key] = merged_value
@@ -522,8 +736,18 @@ def _mcp_manifests_from_refs(refs: list[ComponentRef]) -> list[tuple[Path, dict]
     inventories a disabled server anyway (ADR-0055) and needs the
     reconstruction to say so — otherwise a disabled-but-insecure Codex server
     would be misreported as an active exposure.
+
+    A native Claude `claude_mcp_scope: "local"` ref's real entry lives under
+    `projects[claude_mcp_project_key].mcpServers`, not the file's top-level
+    `mcpServers` `_read_mcp_auth_source` reads — the same name can exist at
+    both (that's the shadowing `effective_mcp_refs` itself resolves for which
+    ref composes), so a naive top-level lookup can attribute the wrong
+    (shadowed) scope's headers, or miss a local-only server's headers
+    entirely. Such a ref's auth source is read from its own scope instead.
     """
     by_path: dict[str, dict] = {}
+    auth_sources: dict[str, dict] = {}
+    native_local_auth_sources: dict[tuple[str, str], dict] = {}
     for ref in refs:
         if (ref.extra or {}).get("component_type") != "mcp_server":
             continue
@@ -532,6 +756,24 @@ def _mcp_manifests_from_refs(refs: list[ComponentRef]) -> list[tuple[Path, dict]
         if not source or name is None:
             continue
         entry: dict = {}
+        project_key = (ref.extra or {}).get("claude_mcp_project_key")
+        if (ref.extra or {}).get("claude_mcp_scope") == "local" and isinstance(project_key, str):
+            cache_key = (source, project_key)
+            if cache_key not in native_local_auth_sources:
+                native_local_auth_sources[cache_key] = _read_native_local_auth_source(
+                    Path(source), project_key
+                )
+            original = native_local_auth_sources[cache_key].get(name)
+        else:
+            if source not in auth_sources:
+                auth_sources[source] = _read_mcp_auth_source(Path(source))
+            original = auth_sources[source].get(name)
+        if isinstance(original, dict):
+            for key in ("headers", "http_headers"):
+                if isinstance(original.get(key), dict):
+                    entry[key] = original[key]
+            if ref.extra.get("claude_mcp_scope") == "project" and "autoApprove" in original:
+                entry["autoApprove"] = original["autoApprove"]
         url = (ref.extra or {}).get("url")
         if isinstance(url, str):
             entry["url"] = url
@@ -539,6 +781,167 @@ def _mcp_manifests_from_refs(refs: list[ComponentRef]) -> list[tuple[Path, dict]
             entry["disabled"] = True
         by_path.setdefault(source, {"mcpServers": {}})["mcpServers"][name] = entry
     return [(Path(source), manifest) for source, manifest in by_path.items()]
+
+
+def _settings_scope_paths(config_dir: Path | None, project_root: Path | None) -> list[Path]:
+    """Every settings-scope representative path an installed Claude Code
+    agent's `mcpServers` layering can be attributed to, mirroring
+    `graph_build._seed_remote_mcps`'s `scope_to_settings_path` and
+    `collect_endpoint_settings_manifests`'s `scope_checks`.
+
+    `collect_endpoint_settings_manifests` attributes a merged
+    `mcpServers.<name>` entry to whichever *one* scope owns the flagged field
+    after the precedence merge — but `_seed_remote_mcps` composes one
+    `mcp_server` ref **per scope** straight from that scope's own raw
+    `mcpServers`, independent of which scope the merge credited. So a scope
+    whose literal header value a higher-precedence scope has since overridden
+    or disabled can still produce a ref pointing at itself. That scope's file
+    was already read and folded into the effective merge —
+    `_uncovered_ref_mcp_manifests` must treat every path here as covered so it
+    never re-derives that shadowed, raw (and possibly stale) value instead of
+    trusting the merge `collect_endpoint_settings_manifests` already computed.
+
+    `config_dir` is `None` for a declared (repo) agent, which has no settings
+    layering to shadow — an empty list is correct there.
+    """
+    if config_dir is None:
+        return []
+    return [
+        path
+        for path in settings_layers.settings_paths_by_scope(config_dir, project_root).values()
+        if path is not None
+    ]
+
+
+def _uncovered_ref_mcp_manifests(
+    refs: list[ComponentRef],
+    manifests: list[tuple[Path, dict]],
+    *,
+    extra_covered: Iterable[Path] = (),
+) -> list[tuple[Path, dict]]:
+    """Composed `mcp_server` refs whose source manifest a directory walk missed.
+
+    Claude Code's `collect_mcp_manifests`/`collect_endpoint_mcp_manifests` walk
+    fixed filenames plus `plugin.json` itself, but a plugin's `mcpServers` may
+    be the string form pointing at an arbitrarily named file (e.g.
+    `custom/auth.json`, resolved in `claude_plugin_root._parse_manifest_refs`).
+    That file composes real `mcp_server` refs but is never one of the walked
+    filenames, so `mcp_header_credential` would silently miss any literal
+    credential it declares. `_mcp_manifests_from_refs` reconstructs a manifest
+    per composed ref regardless of filename; this filters that reconstruction
+    down to sources the walk-based `manifests` didn't already cover, so
+    Cursor/Codex (whose collectors already return `_mcp_manifests_from_refs`
+    output) never see their own entries duplicated back in.
+
+    `extra_covered` (see `_settings_scope_paths`) marks settings-scope files
+    as covered even when they own no key in the current effective merge, so a
+    per-scope ref `_seed_remote_mcps` composed from one of them is never
+    re-read raw here.
+    """
+    covered: set[Path] = set()
+    for path, _ in manifests:
+        try:
+            covered.add(path.resolve())
+        except (OSError, RuntimeError, ValueError):
+            covered.add(path)
+    for path in extra_covered:
+        try:
+            covered.add(path.resolve())
+        except (OSError, RuntimeError, ValueError):
+            covered.add(path)
+    out: list[tuple[Path, dict]] = []
+    for path, manifest in _mcp_manifests_from_refs(refs):
+        try:
+            key = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            key = path
+        if key not in covered:
+            covered.add(key)
+            out.append((path, manifest))
+    return out
+
+
+_AGENT_FRONTMATTER_SUFFIXES = frozenset({".md", ".mdc", ".markdown"})
+
+
+def _read_mcp_auth_source(path: Path) -> dict:
+    # Read only sources selected by composition. Credentials remain in the
+    # local posture pass, never in graph properties or exported inventories.
+    try:
+        text = path.read_text(encoding="utf-8")
+        try:
+            manifest = json.loads(text)
+        except ValueError:
+            # No suffix can pick the reader. `.claude-plugin/plugin.json`'s
+            # string form resolves its reference through `mcp_json.parse`
+            # whatever the file is named, so `config/servers.toml` or
+            # `config/servers.md` may hold JSON and compose as MCP servers.
+            # Dispatching on the extension sent those to a parser that fails
+            # and returns no servers, dropping the credential the composed
+            # server carries.
+            #
+            # Codex TOML and YAML frontmatter both fail the JSON parse above,
+            # so content decides the reader and the extension only picks which
+            # fallback to try.
+            if path.suffix == ".toml":
+                from tools.parsers.codex_config import load_config
+
+                return load_config(path).mcp_servers
+            if path.suffix in _AGENT_FRONTMATTER_SUFFIXES:
+                # A Claude Code (`.md`) or Cursor (`.md`/`.mdc`/`.markdown`)
+                # subagent declares `mcpServers` in a YAML frontmatter block,
+                # not in the file's own body —
+                # `claude_command_agent._agent_frontmatter_child_refs`
+                # composes the real `mcp_server` refs from that frontmatter.
+                from tools.parsers.claude_command_agent import (
+                    _inline_mcp_servers,
+                    _read_frontmatter,
+                )
+
+                return _inline_mcp_servers(_read_frontmatter(path).get("mcpServers"))
+            # Devin CLI reads every file it composes MCP servers from as JSON
+            # with comments, so a composed server's own file may carry them.
+            # No other kind composes a server from a file `json.loads`
+            # rejects, so this changes nothing for them.
+            manifest = jsonc.loads(text)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(manifest, dict):
+        return {}
+    server_map = insecure_transport._get_server_map(manifest)
+    if server_map is None:
+        # Devin's flat `ServerConfig` accepts `serverUrl` as an alias for
+        # `url` (`devin_config.normalize_server_entry`), a key no other
+        # kind's composed source ever carries, so a flat root using only
+        # `serverUrl` misses `_get_server_map`'s kind-neutral `command`/`url`
+        # test. Reusing Devin's own predicate here, rather than widening the
+        # shared one, keeps every other kind's flat-root matching untouched.
+        from tools.parsers import devin_config
+
+        resolved = devin_config.server_map(manifest, allow_flat=True)
+        server_map = resolved[0] if resolved is not None else None
+    return server_map or {}
+
+
+def _read_native_local_auth_source(path: Path, project_key: str) -> dict:
+    """The literal `projects[project_key].mcpServers` map in a native
+    `.claude.json`, mirroring `claude_install.effective_mcp_refs`'s own lookup —
+    unlike `_read_mcp_auth_source`, which only ever reads the file's
+    top-level `mcpServers` (the "user" scope)."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(document, dict):
+        return {}
+    projects = document.get("projects")
+    if not isinstance(projects, dict):
+        return {}
+    project = projects.get(project_key)
+    if not isinstance(project, dict):
+        return {}
+    servers = project.get("mcpServers")
+    return servers if isinstance(servers, dict) else {}
 
 
 def collect_cursor_endpoint_mcp_manifests(
@@ -556,12 +959,8 @@ def collect_cursor_endpoint_mcp_manifests(
 
 
 def _mcp_server_ref_name(ref: ComponentRef) -> str | None:
-    component_path = (ref.extra or {}).get("component_path")
-    if isinstance(component_path, list) and component_path:
-        last = component_path[-1]
-        if isinstance(last, dict) and isinstance(last.get("name"), str):
-            return last["name"]
-    return ref.name
+    leaf = component_path_leaf_name(ref)
+    return ref.name if leaf is None else leaf
 
 
 _CURSOR_PERMISSIONS_FILENAME = "permissions.json"
@@ -584,99 +983,16 @@ def _cursor_permissions_config_dir() -> Path:
     return Path.home() / ".cursor"
 
 
-def _parse_jsonc(text: str) -> object:
-    """Parse JSON that may carry `//` and `/* */` comments and trailing
-    commas — both documented as supported in `permissions.json`
-    (docs/specs/cursor-agent-kind.md "Precedence"). A plain `json.loads`
-    raises on a documented-valid file, so this strips comments and trailing
-    commas in two string-aware passes (never touching either inside a JSON
-    string literal) before handing the result to `json.loads`.
-    """
-    return json.loads(_strip_trailing_commas(_strip_jsonc_comments(text)))
-
-
-def _strip_jsonc_comments(text: str) -> str:
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_string = False
-    escape = False
-    while i < n:
-        ch = text[i]
-        if in_string:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] not in "\r\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _strip_trailing_commas(text: str) -> str:
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_string = False
-    escape = False
-    while i < n:
-        ch = text[i]
-        if in_string:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == ",":
-            j = i + 1
-            while j < n and text[j] in " \t\r\n":
-                j += 1
-            if j < n and text[j] in "}]":
-                i += 1
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 def _load_cursor_permissions(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return {}
     try:
-        data = _parse_jsonc(text)
-    except (json.JSONDecodeError, ValueError):
+        # JSONC: comments and trailing commas are documented as supported in
+        # `permissions.json` (docs/specs/cursor-agent-kind.md "Precedence").
+        data = jsonc.loads(text)
+    except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -797,7 +1113,7 @@ def _realized_plugin_roots(refs: list[ComponentRef]) -> list[Path]:
         # `<root>/.cursor-plugin/plugin.json` and `<root>/plugin.json` both
         # resolve to `<root>`; a presence-only ref names the bundle directory.
         root = manifest.parent
-        if root.name in {".cursor-plugin", ".claude-plugin"}:
+        if root.name in {".cursor-plugin", ".claude-plugin", ".devin-plugin"}:
             root = root.parent
         elif manifest.is_dir():
             root = manifest
@@ -935,3 +1251,270 @@ def collect_codex_project_trust_manifests(
         if projects:
             out.append((config_path, {"projects": projects}))
     return out
+
+
+# --- Devin CLI posture surfaces (ADR-0070) ----------------------------------
+#
+# `insecure_transport` and `mcp_header_credential` derive from the graph's own
+# `mcp_server` refs, for the reason Cursor's and Codex's collectors give: Devin
+# merges its own layers by name, gates every import by `read_config_from`, and
+# records an import beside a same-named native server. A re-walk would have to
+# restate all of it.
+
+
+def collect_devin_mcp_manifests(
+    roots: list[Path],
+    include_gitignored: bool = True,
+    *,
+    refs: list[ComponentRef] | None = None,
+) -> list[tuple[Path, dict]]:
+    """Devin CLI's declared MCP posture surface, derived from composed refs.
+
+    `roots` and `include_gitignored` are accepted and unused — the graph they
+    would have searched was already built under those same settings.
+    """
+    del roots, include_gitignored
+    return _mcp_manifests_from_refs(refs or [])
+
+
+def collect_devin_endpoint_mcp_manifests(
+    config_dir: Path,
+    project_root: Path | None,
+    refs: list[ComponentRef],
+) -> list[tuple[Path, dict]]:
+    """Devin CLI's installed MCP posture surface, derived from composed refs."""
+    del config_dir, project_root
+    return _mcp_manifests_from_refs(refs)
+
+
+# Devin CLI's `permissions` lists declare no components, so, like Cursor's
+# `permissions.json`, they are read directly rather than derived from the
+# graph. What composition already claimed — realized plugin subtrees — still
+# comes from the graph's own `plugin` refs.
+
+
+def _devin_permissions_manifest(
+    chains: list[tuple[list[devin_permissions.PermissionLevel], list]],
+) -> list[tuple[Path, dict]]:
+    allows: list[devin_permissions.EffectiveAllow] = []
+    for chain, own in chains:
+        allows.extend(devin_permissions.effective_allows(chain, own))
+    if not allows:
+        return []
+    view = devin_permissions.DevinPermissions(allows=tuple(allows))
+    return [(allows[0].path, {devin_permissions.MANIFEST_KEY: view})]
+
+
+def collect_devin_permissions_manifests(
+    roots: list[Path],
+    include_gitignored: bool = True,
+    *,
+    refs: list[ComponentRef] | None = None,
+) -> list[tuple[Path, dict]]:
+    """Devin CLI's declared approval policy: `.devin/config.json` and
+    `.devin/config.local.json` at any depth, honouring `include_gitignored`.
+
+    Repo-relative only — a declared scan never reads the scanning machine's
+    user config. Each project directory's lists are judged against its own
+    chain: its ancestors' project configs (loaded when Devin runs in a nested
+    project, the nested one taking precedence) and its own two files.
+    """
+    plugin_roots = _realized_plugin_roots(refs or [])
+    chains: list[tuple[list[devin_permissions.PermissionLevel], list]] = []
+    for root in roots:
+        if root is None or not root.exists():
+            continue
+        spec = None if include_gitignored else load_gitignore_spec(root)
+        projects: set[Path] = set()
+        for name in ("config.json", "config.local.json"):
+            for path in root.rglob(f".devin/{name}"):
+                if is_ignored(path.relative_to(root), spec) or _is_under_any(path, plugin_roots):
+                    continue
+                projects.add(path.parent.parent)
+        for project in sorted(projects):
+            own = _devin_project_levels(project, root, spec)
+            chain = [
+                level
+                for ancestor in _ancestors_from(root, project)
+                for level in _devin_project_levels(ancestor, root, spec)
+            ]
+            if own:
+                chains.append((chain, own))
+    return _devin_permissions_manifest(chains)
+
+
+def _ancestors_from(root: Path, project: Path) -> list[Path]:
+    """`root`, then each directory down to and including `project`."""
+    relative = project.relative_to(root)
+    return [root.joinpath(*relative.parts[:depth]) for depth in range(len(relative.parts) + 1)]
+
+
+def _devin_project_levels(
+    project: Path, root: Path, spec
+) -> list[devin_permissions.PermissionLevel]:
+    levels = []
+    for name in ("config.json", "config.local.json"):
+        path = project / ".devin" / name
+        if path.is_file() and is_ignored(path.relative_to(root), spec):
+            continue
+        level = devin_permissions.read_level(path)
+        if level is not None:
+            levels.append(level)
+    return levels
+
+
+def collect_devin_endpoint_permissions_manifests(
+    config_dir: Path,
+    project_root: Path | None,
+) -> list[tuple[Path, dict]]:
+    """Devin CLI's installed approval policy: the user's `config.json`, then
+    each project layer's `.devin/config.json` and `.devin/config.local.json`
+    from the repository root down to the project, lowest precedence first --
+    the same layers composition reads (`devin_config.project_layers`).
+    Organisation-level rules come from Devin's service and are not on disk."""
+    from tools.parsers import devin_config
+
+    paths = [config_dir / "config.json"]
+    if project_root is not None:
+        for layer in reversed(devin_config.project_layers(project_root)):
+            paths += [layer / ".devin" / "config.json", layer / ".devin" / "config.local.json"]
+    chain = [level for path in paths if (level := devin_permissions.read_level(path)) is not None]
+    return _devin_permissions_manifest([(chain, chain)])
+
+
+# --- Pi posture surfaces (ADR-0081) -----------------------------------------
+#
+# `insecure_transport` and `mcp_header_credential` derive from the graph's own
+# `mcp_server` refs, for the reason Cursor's, Codex's and Devin's collectors
+# give: Pi merges its two `mcp.json` scopes by name, applies project overrides
+# and drops entries it rejects. A re-walk would have to restate all of it.
+
+
+def collect_pi_mcp_manifests(
+    roots: list[Path],
+    include_gitignored: bool = True,
+    *,
+    refs: list[ComponentRef] | None = None,
+) -> list[tuple[Path, dict]]:
+    """Pi's declared MCP posture surface, derived from composed refs.
+
+    `roots` and `include_gitignored` are accepted and unused — the graph they
+    would have searched was already built under those same settings.
+    """
+    del roots, include_gitignored
+    return _mcp_manifests_from_refs(refs or [])
+
+
+def collect_pi_endpoint_mcp_manifests(
+    config_dir: Path,
+    project_root: Path | None,
+    refs: list[ComponentRef],
+) -> list[tuple[Path, dict]]:
+    """Pi's installed MCP posture surface, derived from composed refs."""
+    del config_dir, project_root
+    return _mcp_manifests_from_refs(refs)
+
+
+def collect_pi_project_trust_manifests(
+    config_root: Path,
+    project_root: Path | None = None,
+    refs: list[ComponentRef] | None = None,
+) -> list[tuple[Path, dict]]:
+    """Directories `<agent dir>/trust.json` records as trusted. A trusted
+    directory, and each directory below it, loads its `.pi/` extensions, which
+    run as code in the Pi process. Read directly: trust declares no
+    components. An unreadable store yields nothing, as Pi refuses it too."""
+    from tools.parsers import pi_config
+
+    path = config_root / pi_config.TRUST_FILENAME
+    try:
+        trust = pi_config.load_trust(path)
+    except (OSError, ValueError):
+        return []
+    projects = {directory: "trusted" for directory, decision in trust.items() if decision is True}
+    return [(path, {"projects": projects})] if projects else []
+
+
+# --- OpenCode posture surfaces (ADR-0083) ------------------------------------
+#
+# Derived from the graph's own `mcp_server` refs, as for Cursor, Codex and
+# Devin: OpenCode merges a server across files by name, and a re-walk would
+# have to restate the merge. Each composed server names the files it merges
+# from (`opencode_config.LAYERS_KEY`), so a header is attributed to the file
+# that sets it. Header values stay in this posture pass, never on a ref.
+
+
+def collect_opencode_mcp_manifests(
+    roots: list[Path],
+    include_gitignored: bool = True,
+    *,
+    refs: list[ComponentRef] | None = None,
+) -> list[tuple[Path, dict]]:
+    """OpenCode's declared MCP posture surface, derived from composed refs.
+
+    `roots` and `include_gitignored` are accepted and unused — the graph they
+    would have searched was already built under those same settings.
+    """
+    del roots, include_gitignored
+    return _opencode_mcp_manifests(refs or [])
+
+
+def collect_opencode_endpoint_mcp_manifests(
+    config_dir: Path,
+    project_root: Path | None,
+    refs: list[ComponentRef],
+) -> list[tuple[Path, dict]]:
+    """OpenCode's installed MCP posture surface, derived from composed refs."""
+    del config_dir, project_root
+    return _opencode_mcp_manifests(refs)
+
+
+def _opencode_mcp_manifests(refs: list[ComponentRef]) -> list[tuple[Path, dict]]:
+    """One `mcpServers` entry per composed OpenCode server, keyed by the file
+    the server is attributed to. Its `headers` merge across the server's files
+    in precedence order, as OpenCode merges them, and `_header_owners` names the
+    file that sets each one."""
+    from tools.parsers import opencode_config
+
+    entries: dict[Path, dict] = {}
+
+    def declared(path: Path, name: str) -> dict:
+        if path not in entries:
+            try:
+                data = opencode_config.load(path)
+                entries[path] = {
+                    key: item.entry for key, item in opencode_config.mcp_entries(data).items()
+                }
+            except (OSError, ValueError):
+                entries[path] = {}
+        entry = entries[path].get(name)
+        return entry if isinstance(entry, dict) else {}
+
+    by_path: dict[str, dict] = {}
+    for ref in refs:
+        extra = ref.extra or {}
+        layers = extra.get(opencode_config.LAYERS_KEY)
+        name = _mcp_server_ref_name(ref)
+        if extra.get("component_type") != "mcp_server" or not isinstance(layers, list):
+            continue
+        if not ref.source_manifest or name is None:
+            continue
+        headers: dict = {}
+        owners: dict[str, Path] = {}
+        for layer in layers:
+            layer_headers = declared(Path(layer), name).get("headers")
+            if isinstance(layer_headers, dict):
+                for header, value in layer_headers.items():
+                    headers[header] = opencode_config.dollar_references(value)
+                    owners[f"headers.{header}"] = Path(layer)
+        entry: dict = {"_component_source": Path(ref.source_manifest)}
+        url = extra.get("url")
+        if isinstance(url, str):
+            entry["url"] = url
+        if headers:
+            entry["headers"] = headers
+            entry["_header_owners"] = owners
+        if extra.get("enabled") is False:
+            entry["disabled"] = True
+        by_path.setdefault(ref.source_manifest, {"mcpServers": {}})["mcpServers"][name] = entry
+    return [(Path(source), manifest) for source, manifest in by_path.items()]
